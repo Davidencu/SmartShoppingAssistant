@@ -3,9 +3,8 @@ OpenAI (gpt-4o-mini) side of the pipeline:
 
   • classify_intent_and_route — first gate: intent classification, parameter
     extraction and localized search query. Falls back to Gemini on failure.
-  • sanity_check_products     — verifies Gemini's ranked picks are the right
+  • sanity_check_products     — verifies the ranked picks are the right
     product type. Fails open.
-  • score_products            — fallback scorer when Gemini scoring fails.
 """
 import json
 import logging
@@ -101,49 +100,6 @@ def classify_intent_and_route(messages, city: str = "", country: str = "") -> di
     return _gemini_fallback(messages, city, country)
 
 
-def score_products(prompt: str) -> list[dict]:
-    """
-    Fallback scorer used by gemini_service.score_and_rank_products when Gemini fails.
-    Takes the compact scoring prompt and returns the `ranked_products` list in the
-    same shape Gemini produces. Returns [] when OpenAI is unavailable or fails, so
-    the caller's own fallbacks still apply.
-    Runs synchronously — call via run_in_threadpool from async handlers.
-    """
-    if not _openai_client:
-        logger.warning("[OPENAI-SCORE] no client configured — skipping fallback scorer")
-        return []
-
-    import openai as _openai_lib
-    delay = 1.0
-    for attempt in range(_BACKOFF_ATTEMPTS):
-        try:
-            resp = _openai_client.chat.completions.create(
-                model=_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-                temperature=0.1,
-                max_tokens=4096,
-            )
-            raw = resp.choices[0].message.content or ""
-            ranked = json.loads(raw).get("ranked_products", [])
-            logger.info("[OPENAI-SCORE] fallback scorer returned %d products", len(ranked))
-            return ranked if isinstance(ranked, list) else []
-        except (_openai_lib.RateLimitError, _openai_lib.InternalServerError) as exc:
-            if attempt == _BACKOFF_ATTEMPTS - 1:
-                logger.error("[OPENAI-SCORE] failed after %d attempts: %s", _BACKOFF_ATTEMPTS, exc)
-                return []
-            logger.warning(
-                "[OPENAI-SCORE] attempt %d/%d overloaded, retrying in %.0fs…",
-                attempt + 1, _BACKOFF_ATTEMPTS, delay,
-            )
-            time.sleep(delay)
-            delay *= 2
-        except Exception as exc:
-            logger.error("[OPENAI-SCORE] failed: %s", exc)
-            return []
-    return []
-
-
 def _gemini_fallback(messages, city: str, country: str) -> dict:
     """Circuit-breaker fallback to Gemini when OpenAI is unavailable."""
     logger.warning("[OPENAI-ROUTER] activating Gemini classify_intent fallback")
@@ -157,7 +113,7 @@ def sanity_check_products(
     user_preference: str | None = None,
 ) -> list[dict]:
     """
-    OpenAI sanity check: verify each Gemini-ranked product actually matches
+    OpenAI sanity check: verify each ranked product actually matches
     what the user asked for. Catches hallucinated categories (user asked for
     bikes, Gemini returned cars) and product-category page titles returned as
     if they were individual products.

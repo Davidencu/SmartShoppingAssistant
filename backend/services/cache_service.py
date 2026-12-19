@@ -2,11 +2,15 @@ import logging
 from typing import Optional
 
 from services.supabase_service import get_supabase_admin
-from services.jsonld_service import extract_bs4_facts, extract_jsonld_facts
 
 logger = logging.getLogger(__name__)
 
 _SIMILARITY_THRESHOLD = 0.92
+
+
+def _country_key(country: str | None) -> str:
+    """Normalise the user's country so 'Romania' and 'romania ' share cache entries."""
+    return (country or "").strip().lower()
 
 
 def lookup_cache(
@@ -14,9 +18,12 @@ def lookup_cache(
     category: str,
     budget_max: Optional[float] = None,
     budget_currency: Optional[str] = None,
+    country: str = "",
 ) -> Optional[list[dict]]:
     """
     Query the semantic cache using pgvector cosine similarity + metadata filters.
+    A hit needs the same country, same category, a compatible budget and a similar
+    meaning (cosine similarity above the threshold).
     Returns the cached products list on a hit, or None on a miss.
     Runs synchronously — call via run_in_threadpool from async handlers.
     """
@@ -31,12 +38,15 @@ def lookup_cache(
                 "p_budget_max": budget_max,
                 "p_budget_currency": budget_currency,
                 "p_threshold": _SIMILARITY_THRESHOLD,
+                "p_country": _country_key(country),
             },
         ).execute()
         if result.data:
             return result.data[0]["results_json"]
     except Exception as exc:
-        logger.warning("Cache lookup error: %s", exc)
+        # Most likely cause: migration 012 (search_cache.country) isn't applied yet.
+        # Failing closed (no cache) is safe; serving another country's results is not.
+        logger.warning("Cache lookup error (is migration 012 applied?): %s", exc)
     return None
 
 
@@ -48,6 +58,7 @@ def save_cache(
     budget_currency: Optional[str],
     preference: Optional[str],
     results_json: list[dict],
+    country: str = "",
 ) -> None:
     """
     Persist a fresh search result to the semantic cache (6-hour TTL set by DB default).
@@ -65,48 +76,36 @@ def save_cache(
                 "budget_currency": budget_currency or "USD",
                 "preference": preference,
                 "results_json": results_json,
+                "country": _country_key(country),
             }
         ).execute()
     except Exception as exc:
-        logger.warning("Cache save error: %s", exc)
+        logger.warning("Cache save error (is migration 012 applied?): %s", exc)
 
 
 def clear_all_caches() -> dict:
     """
-    Wipe every cache layer:
-      1. Supabase search_cache table  — all persisted product results
-      2. In-process LRU scrape cache  — scraped page markdown / JSON-LD
-      3. Bloom filter                 — URL-seen tracker
-      4. functools lru_cache          — parsed JSON-LD and BS4 facts
+    Wipe every cache that holds search or page data:
+      1. Supabase search_cache  — finished product results
+      2. Supabase scrape_cache  — downloaded product pages
+      3. shop_policy_cache      — per-shop shipping/return policy info (memory)
     Returns a summary dict.
     """
-    from services.scraper_service import clear_memory_cache
-    from services.gemini_service import clear_logistics_cache
+    from services import shop_policy_cache
 
     summary: dict = {}
+    supabase = get_supabase_admin()
 
-    # 1. Supabase — delete every row from search_cache
-    try:
-        supabase = get_supabase_admin()
-        # Supabase requires a filter; neq("id", 0) matches every row safely
-        supabase.table("search_cache").delete().neq("id", "00000000-0000-0000-0000-000000000000").execute()
-        summary["supabase_search_cache"] = "cleared"
-        logger.info("[CACHE] Supabase search_cache wiped")
-    except Exception as exc:
-        summary["supabase_search_cache"] = f"error: {exc}"
-        logger.error("[CACHE] Supabase clear failed: %s", exc)
+    # Supabase requires a filter on delete; a never-null column filter matches every row.
+    for table, key in (("search_cache", "id"), ("scrape_cache", "url")):
+        try:
+            supabase.table(table).delete().not_.is_(key, "null").execute()
+            summary[f"supabase_{table}"] = "cleared"
+            logger.info("[CACHE] Supabase %s wiped", table)
+        except Exception as exc:
+            summary[f"supabase_{table}"] = f"error: {exc}"
+            logger.error("[CACHE] Supabase %s clear failed: %s", table, exc)
 
-    # 2 & 3. In-process LRU + Bloom filter + policy cache
-    summary.update(clear_memory_cache())
-
-    # 4. Logistics extraction cache
-    summary.update(clear_logistics_cache())
-
-    # 5. functools lru_cache for HTML parse results
-    extract_jsonld_facts.cache_clear()
-    extract_bs4_facts.cache_clear()
-    summary["jsonld_lru_cache"] = "cleared"
-    summary["bs4_lru_cache"] = "cleared"
-
+    summary.update(shop_policy_cache.clear())
     logger.info("[CACHE] all caches cleared: %s", summary)
     return summary

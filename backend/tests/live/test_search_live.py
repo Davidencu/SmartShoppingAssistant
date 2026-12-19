@@ -179,7 +179,7 @@ class TestLiveFullPipeline:
         """
         import asyncio
         from models.search import ChatMessage
-        from services import gemini_service, tavily_service, scraper_service
+        from services import gemini_service, tavily_service, scraper_service, scoring_service
 
         messages = [
             ChatMessage(
@@ -200,7 +200,7 @@ class TestLiveFullPipeline:
         assert any(s.get("markdown") for s in scraped)
 
         params = intent_data.get("collected_params", {})
-        ranked = gemini_service.score_and_rank_products(
+        ranked = scoring_service.score_and_rank_products(
             scraped,
             f"{params.get('preference')} {params.get('category')}",
             budget_max=params.get("budget_max"),
@@ -386,7 +386,7 @@ class TestLiveUnderBudgetScoring:
         """
         import asyncio
         from models.search import ChatMessage
-        from services import gemini_service, tavily_service, scraper_service
+        from services import gemini_service, tavily_service, scraper_service, scoring_service
         from routers.search import _build_search_query
         from models.search import IntentParams
 
@@ -414,7 +414,7 @@ class TestLiveUnderBudgetScoring:
         usable = [s for s in scraped if len(s.get("markdown") or "") > 200]
         assert len(usable) >= 1, "Scraper returned no usable content"
 
-        ranked = gemini_service.score_and_rank_products(
+        ranked = scoring_service.score_and_rank_products(
             usable,
             "Logitech wireless mouse",
             budget_max=5000.0,
@@ -439,7 +439,7 @@ class TestLiveUnderBudgetScoring:
         """
         import asyncio
         from models.search import ChatMessage
-        from services import gemini_service, tavily_service, scraper_service
+        from services import gemini_service, tavily_service, scraper_service, scoring_service
 
         intent_data = gemini_service.classify_intent(
             [ChatMessage(role="user", content="laptop under 2000 RON, no brand preference")],
@@ -458,7 +458,7 @@ class TestLiveUnderBudgetScoring:
         usable = [s for s in scraped if len(s.get("markdown") or "") > 200]
         assert len(usable) >= 1
 
-        ranked = gemini_service.score_and_rank_products(
+        ranked = scoring_service.score_and_rank_products(
             usable,
             "laptop best value for budget",
             budget_max=params.get("budget_max", 2000.0),

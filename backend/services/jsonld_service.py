@@ -12,7 +12,6 @@ Edge cases handled:
   - offers is nested dict : product.offers.price / product.offers.priceCurrency
   - price is a string     : "1 799,00" → 1799.0
 """
-import functools
 import json
 import logging
 import re
@@ -83,12 +82,6 @@ def _detect_visual_oos(soup: BeautifulSoup) -> bool:
     return False
 
 
-# How many unique HTML pages to keep parsed results for.
-# Popular products (gaming laptops, phones) are requested by many concurrent users;
-# the cache turns O(n·parse) into O(1·parse + (n-1)·lookup) for identical pages.
-# At 256 entries × ~50 KB avg HTML ≈ 13 MB upper bound on additional retained strings.
-_JSONLD_CACHE_SIZE = 256
-
 
 def _extract_microdata_rating(html: str) -> dict:
     """
@@ -137,16 +130,13 @@ def _extract_microdata_rating(html: str) -> dict:
     return facts
 
 
-@functools.lru_cache(maxsize=_JSONLD_CACHE_SIZE)
 def extract_jsonld_facts(text: str) -> dict:
     """
     Search for Schema.org Product JSON-LD in any text (raw HTML or Markdown).
     Returns a dict with confirmed facts, or {} if nothing found.
 
-    Results are LRU-cached by the full text string.  When many users request
-    the same popular product (e.g. a gaming laptop), the regex + JSON parsing
-    runs once and every subsequent caller gets the cached dict in O(1).
-    Callers must NOT mutate the returned dict (it is the live cache value).
+    Not cached: each page is parsed once per scrape, and the parsed result is
+    stored with the page in scrape_cache.
     """
     raw_blocks: list[str] = []
 
@@ -318,7 +308,6 @@ def _extract_shipping_details(shipping: dict, facts: dict) -> None:
         facts["availability"] = "Cannot Ship"
 
 
-@functools.lru_cache(maxsize=_JSONLD_CACHE_SIZE)
 def extract_bs4_facts(html: str) -> dict:
     """
     Secondary structured-data extractor that covers signals JSON-LD misses:
@@ -331,7 +320,6 @@ def extract_bs4_facts(html: str) -> dict:
 
     Returns a dict in the same format as extract_jsonld_facts.
     JSON-LD is authoritative; callers should merge with JSON-LD winning on conflicts.
-    Callers must NOT mutate the returned dict.
     """
     facts: dict = {}
     try:

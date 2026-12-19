@@ -7,6 +7,7 @@ import asyncio
 from unittest.mock import patch
 
 import services.scraper_service as svc
+from services import shop_policy_cache
 
 
 def run(coro):
@@ -32,7 +33,7 @@ MINIMAL_HTML = """
 
 class TestParseHtml:
     def setup_method(self):
-        svc._policy_cache.clear()
+        shop_policy_cache.clear()
 
     def test_returns_empty_markdown_for_empty_html(self):
         result = svc._parse_html("https://example.com/p", "")
@@ -62,7 +63,8 @@ class TestParseHtml:
 
     def test_policy_cache_populated_for_domain(self):
         svc._parse_html("https://shop.example.com/product/1", MINIMAL_HTML)
-        assert "shop.example.com" in svc._policy_cache
+        # The domain is now claimed: nobody else will start a second policy lookup.
+        assert shop_policy_cache.reserve("shop.example.com") is False
 
     def test_policy_cache_reused_on_second_call_same_domain(self):
         svc._parse_html("https://shop.example.com/product/1", MINIMAL_HTML)
@@ -89,8 +91,7 @@ class TestScrapeUrls:
     """curl_cffi priority-queue scraper."""
 
     def setup_method(self):
-        svc._policy_cache.clear()
-        svc._url_cache._store.clear()
+        shop_policy_cache.clear()
 
     def test_returns_scheduler_results_directly(self):
         urls = ["https://example.com/laptop-asus-vivobook-15-90NB0123"]
@@ -99,7 +100,8 @@ class TestScrapeUrls:
             async def _submit(url, priority):
                 return _make_resolved_future(_rich(url))
 
-            with patch.object(svc._scheduler, "submit", side_effect=_submit):
+            with patch.object(svc, "_db_cache_get_many", return_value={}), \
+                 patch.object(svc._scheduler, "submit", side_effect=_submit):
                 return await svc.scrape_urls(urls)
 
         results = run(_run())

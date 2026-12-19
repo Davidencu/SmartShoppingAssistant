@@ -275,8 +275,8 @@ class TestNicheSiteScrapingLive:
     """
 
     def setup_method(self):
-        import services.scraper_service as svc
-        svc._policy_cache.clear()
+        from services import shop_policy_cache
+        shop_policy_cache.clear()
 
     def _scrape(self, url: str) -> dict:
         from services.scraper_service import _fetch_one_sync
@@ -398,8 +398,8 @@ class TestNicheVsMainstreamComparison:
     def setup_method(self):
         if not os.environ.get("RUN_NICHE_COMPARISON"):
             pytest.skip("Set RUN_NICHE_COMPARISON=1 to run the full comparison (~5 HTTP requests)")
-        import services.scraper_service as svc
-        svc._policy_cache.clear()
+        from services import shop_policy_cache
+        shop_policy_cache.clear()
 
     def test_niche_vs_mainstream_pipeline(self):
         """

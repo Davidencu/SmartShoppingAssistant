@@ -1,15 +1,12 @@
 """
-High-throughput scraper service with three concurrency primitives:
+Scraper service.
 
-1. BloomFilter  — compact bit-array tracking every URL ever scraped.
-                  Eliminates the need to hold 10,000+ URL strings in RAM.
-                  ~1% false-positive rate at 100k capacity ≈ 120 KB of bits.
+Caching: downloaded pages live in ONE place, the Supabase `scrape_cache` table
+(24 h). `scrape_urls` reads it with a single batch query, only the misses are
+downloaded, and fresh pages are written back in the background. Per-shop
+shipping/return policy info is cached by `shop_policy_cache`.
 
-2. _LRUCache    — exact scrape-result store (markdown + jsonld) for recently
-                  seen URLs.  Bloom filter says "probably seen"; this confirms
-                  and returns the actual payload without a network round-trip.
-
-3. ScraperScheduler — asyncio.PriorityQueue-backed worker pool.
+ScraperScheduler — asyncio.PriorityQueue-backed worker pool.
                   P1 (user request) → processed immediately, no delay.
                   P5 (background refresh) → 3 s between scrapes = polite,
                   server-friendly rate that avoids IP bans.
@@ -24,23 +21,22 @@ import asyncio
 import hashlib
 import json as _json
 import logging
-import math
 import random
 import re
 import threading
 import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from collections.abc import Awaitable, Callable
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urljoin, urlparse
 from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 from curl_cffi.requests import Session
 
+from services import shop_policy_cache
 from services.jsonld_service import extract_bs4_facts, extract_jsonld_facts
 
 
@@ -155,31 +151,6 @@ _proxy_required_domains: set[str] = set()
 
 _DB_CACHE_TTL_HOURS = 24
 
-def _db_cache_get(url: str) -> dict | None:
-    """
-    Return a cached scrape result from Supabase when it is < 24 h old.
-    Returns None on cache miss or any DB error (graceful degradation).
-    """
-    try:
-        from services.supabase_service import get_supabase_admin
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=_DB_CACHE_TTL_HOURS)).isoformat()
-        res = (
-            get_supabase_admin()
-            .table("scrape_cache")
-            .select("url, markdown, jsonld, shipping_policy_url, return_policy_text")
-            .eq("url", url)
-            .gte("scraped_at", cutoff)
-            .limit(1)
-            .execute()
-        )
-        if res.data:
-            logger.debug("[DB-CACHE] hit for %s", url)
-            return res.data[0]
-    except Exception as exc:
-        logger.debug("[DB-CACHE] get error for %s: %s", url, exc)
-    return None
-
-
 def _db_cache_put(url: str, result: dict) -> None:
     """
     Upsert a successful scrape result into Supabase scrape_cache.
@@ -207,14 +178,14 @@ def _db_cache_put_bg(url: str, result: dict) -> None:
     threading.Thread(target=_db_cache_put, args=(url, result), daemon=True).start()
 
 
-def _db_cache_get_batch(urls: list[str]) -> None:
+def _db_cache_get_many(urls: list[str]) -> dict[str, dict]:
     """
-    Single Supabase query for all URLs — pre-warms the in-process LRU cache.
-    Called once in scrape_urls before the per-URL scheduler submit loop,
-    turning N sequential DB round-trips into 1 batch round-trip.
+    One Supabase query for all URLs: returns {url: cached_result} for every page
+    scraped less than 24 h ago. Any DB error returns {} (graceful degradation:
+    everything is simply downloaded live).
     """
     if not urls:
-        return
+        return {}
     try:
         from services.supabase_service import get_supabase_admin
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=_DB_CACHE_TTL_HOURS)).isoformat()
@@ -226,12 +197,12 @@ def _db_cache_get_batch(urls: list[str]) -> None:
             .gte("scraped_at", cutoff)
             .execute()
         )
-        for row in res.data or []:
-            _url_cache.put(row["url"], row)
-            _scraped_bloom.add(row["url"])
-        logger.debug("[DB-CACHE-BATCH] pre-warmed %d/%d URLs", len(res.data or []), len(urls))
+        hits = {row["url"]: row for row in (res.data or []) if row.get("markdown")}
+        logger.debug("[DB-CACHE] %d/%d URLs served from scrape_cache", len(hits), len(urls))
+        return hits
     except Exception as exc:
-        logger.debug("[DB-CACHE-BATCH] batch get error: %s", exc)
+        logger.debug("[DB-CACHE] batch get error: %s", exc)
+        return {}
 
 
 # ── Hostile-domain persistence ────────────────────────────────────────────────
@@ -382,96 +353,6 @@ _PRIORITY_DELAYS: dict[int, float] = {
 }
 
 
-# Bloom Filter
-
-class BloomFilter:
-    """
-    Space-efficient probabilistic URL-seen tracker.
-
-    Uses Kirsch-Mitzenmacher double-hashing (md5 + sha1) to derive k hash
-    positions from two base hashes, keeping per-item cost to two digests
-    regardless of the number of hash functions.
-
-    Memory: ~120 KB for capacity=100_000, error_rate=0.01.
-    False negatives: impossible.  False positives: ~1% at capacity.
-    """
-
-    __slots__ = ("_size", "_hash_count", "_bits")
-
-    def __init__(self, capacity: int = 100_000, error_rate: float = 0.01):
-        # Optimal bit-array size: m = -n·ln(p) / (ln 2)²
-        self._size: int = max(1, int(-capacity * math.log(error_rate) / math.log(2) ** 2))
-        # Optimal number of hash functions: k = (m/n)·ln 2
-        self._hash_count: int = max(1, int(self._size / capacity * math.log(2)))
-        self._bits = bytearray(self._size // 8 + 1)
-
-    # internal helpers
-
-    def _positions(self, item: str) -> list[int]:
-        encoded = item.encode()
-        h1 = int.from_bytes(hashlib.md5(encoded, usedforsecurity=False).digest(), "little")
-        h2 = int.from_bytes(hashlib.sha1(encoded).digest(), "little")  # noqa: S324
-        return [(h1 + i * h2) % self._size for i in range(self._hash_count)]
-
-    # public API
-
-    def add(self, item: str) -> None:
-        for pos in self._positions(item):
-            self._bits[pos >> 3] |= 1 << (pos & 7)
-
-    def __contains__(self, item: str) -> bool:
-        return all(self._bits[pos >> 3] & (1 << (pos & 7)) for pos in self._positions(item))
-
-    @property
-    def bit_count(self) -> int:
-        return self._size
-
-    def approx_item_count(self) -> int:
-        """Estimate number of distinct items added (based on set-bit ratio)."""
-        set_bits = sum(bin(b).count("1") for b in self._bits)
-        ratio = min(set_bits / self._size, 0.9999)
-        return int(-self._size / self._hash_count * math.log(1.0 - ratio))
-
-
-# URL result LRU cache
-
-class _LRUCache:
-    """
-    Bounded LRU cache for scrape results (markdown + jsonld per URL).
-    OrderedDict preserves insertion/access order; popitem(last=False)
-    evicts the least-recently-used entry when at capacity.
-    """
-
-    def __init__(self, maxsize: int = 2_000):
-        self._store: OrderedDict[str, dict] = OrderedDict()
-        self._maxsize = maxsize
-
-    def get(self, key: str) -> Optional[dict]:
-        if key not in self._store:
-            return None
-        self._store.move_to_end(key)
-        return self._store[key]
-
-    def put(self, key: str, value: dict) -> None:
-        if key in self._store:
-            self._store.move_to_end(key)
-            self._store[key] = value              # update value in-place
-        else:
-            if len(self._store) >= self._maxsize:
-                self._store.popitem(last=False)   # evict LRU entry
-            self._store[key] = value
-
-    def __len__(self) -> int:
-        return len(self._store)
-
-
-# Module-level singletons
-
-# Bloom filter: ~120 KB covering 100k URLs, ~1% false-positive rate
-_scraped_bloom = BloomFilter(capacity=100_000, error_rate=0.01)
-
-# URL scrape-result cache: at most 2000 pages (~20–100 KB each) in RAM
-_url_cache = _LRUCache(maxsize=2_000)
 
 
 
@@ -506,9 +387,6 @@ _url_cache = _LRUCache(maxsize=2_000)
 
 
 
-
-# Per-domain policy cache: domain → {"shipping_url": str|None, "return_text": str|None}
-_policy_cache: dict[str, dict] = {}
 
 _SHIPPING_KEYWORDS = [
     "shipping", "delivery", "livrare", "transport", "versand", "livraison",
@@ -873,7 +751,7 @@ def _fetch_policy_bg(domain: str, html: str, base_url: str) -> None:
     """
     Fetch return/shipping policy pages in a daemon thread so _parse_html returns
     immediately without waiting for a second HTTP round-trip.
-    Updates _policy_cache[domain] in-place once the fetch completes.
+    Stores the result in shop_policy_cache once the fetch completes.
     """
     shipping_url, return_url = _find_policy_links(html, base_url)
     return_text: str | None = None
@@ -891,7 +769,7 @@ def _fetch_policy_bg(domain: str, html: str, base_url: str) -> None:
                     return_text = _extract_text_bs4(rr.text) or None
         except Exception as exc:
             logger.debug("[SCRAPER] return policy fetch failed for %s: %s", return_url, exc)
-    _policy_cache[domain] = {"shipping_url": shipping_url, "return_text": return_text}
+    shop_policy_cache.put_policy(domain, shipping_url, return_text)
     if shipping_url:
         logger.info("[SCRAPER] shipping policy URL found for %s: %s", domain, shipping_url)
     if return_text:
@@ -905,7 +783,7 @@ def _parse_html(url: str, html: str) -> dict:
     Extract structured facts from already-fetched HTML.
     JSON-LD wins on key conflict with BS4 heuristics.
     Logistics data is merged from JSON-LD shippingDetails and __NEXT_DATA__.
-    Policy pages are fetched once per domain and cached in _policy_cache.
+    Policy pages are fetched once per domain and cached in shop_policy_cache.
     """
     if not html:
         return {"url": url, "markdown": "", "jsonld": {}, "has_buy_button": False, "shipping_policy_url": None, "return_policy_text": None}
@@ -934,15 +812,14 @@ def _parse_html(url: str, html: str) -> dict:
     # without blocking on a second HTTP request. The first product from a new
     # domain returns None for policy fields; subsequent ones hit the cache.
     domain = _extract_domain(url)
-    if domain not in _policy_cache:
-        _policy_cache[domain] = {"shipping_url": None, "return_text": None}  # placeholder
+    if shop_policy_cache.reserve(domain):
         threading.Thread(
             target=_fetch_policy_bg,
             args=(domain, html, url),
             daemon=True,
         ).start()
 
-    cached = _policy_cache.get(domain, {})
+    cached = shop_policy_cache.get(domain)
     return {
         "url": url,
         "markdown": markdown,
@@ -1161,30 +1038,24 @@ def _fetch_ghost_layer_sync(url: str) -> dict:
 
 def _fetch_one_sync(url: str) -> dict:
     """
-    3-step cost-ordered waterfall.
+    2-step live-fetch waterfall (the cache is checked earlier, in scrape_urls).
 
-    Step 1 — DB Cache (Supabase, 24 h TTL): free, zero retailer traffic.
-    Step 2 — curl_cffi direct (Chrome fingerprint) with lazy residential proxy
+    Step 1 — curl_cffi direct (Chrome fingerprint) with lazy residential proxy
              escalation for hostile domains.
-    Step 3 — Ghost Layer (Internet Archive): free last resort; extracts JSON-LD
+    Step 2 — Ghost Layer (Internet Archive): free last resort; extracts JSON-LD
              from archival snapshots when the live page is fully blocked.
+    Successful results are written to scrape_cache in the background.
     """
     domain = _extract_domain(url)
 
-    # ── Step 1: DB cache ─────────────────────────────────────────────────────
-    cached = _db_cache_get(url)
-    if cached:
-        logger.info("[WATERFALL] Cache Hit - returning data for: %s", url)
-        return cached
-
-    # ── Step 2: curl_cffi (direct → proxy escalation handled inside) ─────────
+    # ── Step 1: curl_cffi (direct → proxy escalation handled inside) ─────────
     logger.debug("[WATERFALL] curl_cffi → %s", url)
     result = _fetch_direct_sync(url, domain)
     if not result.get("_blocked"):
         _db_cache_put_bg(url, result)
         return result
 
-    # ── Step 3: Ghost Layer ───────────────────────────────────────────────────
+    # ── Step 2: Ghost Layer ───────────────────────────────────────────────────
     if result.get("_cf_challenge"):
         logger.info("[WATERFALL] CF challenge — skipping ghost layer for %s", url)
         return result
@@ -1237,15 +1108,6 @@ class ScraperScheduler:
         while True:
             priority, _seq, url, future = await self._queue.get()
             try:
-                # Fast path: result already in LRU cache (confirmed by exact match)
-                cached = _url_cache.get(url)
-                if cached is not None:
-                    logger.debug("[SCHEDULER] cache hit for %s", url)
-                    if not future.done():
-                        future.set_result(cached)
-                    self._queue.task_done()
-                    continue
-
                 # Polite delay for low-priority work
                 delay = _PRIORITY_DELAYS.get(priority, 0.0)
                 if delay > 0:
@@ -1255,11 +1117,6 @@ class ScraperScheduler:
                     loop.run_in_executor(_scrape_executor, _fetch_one_sync, url),
                     timeout=_TIMEOUT + 5,
                 )
-
-                # Register in bloom filter; cache only pages with real content
-                _scraped_bloom.add(url)
-                if result.get("markdown"):
-                    _url_cache.put(url, result)
 
                 logger.debug(
                     "[SCHEDULER] scraped %s (p%d, %d chars)",
@@ -1278,22 +1135,11 @@ class ScraperScheduler:
     # Public API
 
     async def submit(self, url: str, priority: int) -> asyncio.Future:
-        """
-        Enqueue a URL for scraping and return an asyncio.Future.
-        If the URL is probably-seen (bloom) AND the result is cached (LRU),
-        the future is resolved immediately without touching the queue.
-        """
+        """Enqueue a URL for scraping and return an asyncio.Future for its result."""
         await self._ensure_started()
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-
-        # Two-level fast path: bloom says "probably seen" → confirm in LRU cache
-        if url in _scraped_bloom:
-            cached = _url_cache.get(url)
-            if cached is not None:
-                future.set_result(cached)
-                return future
 
         self._seq += 1
         await self._queue.put((priority, self._seq, url, future))
@@ -1307,22 +1153,6 @@ _scheduler = ScraperScheduler(num_workers=12)
 
 # Load proxy config + hostile-domain list at import time (no-op if vars are empty)
 _init_proxy()
-
-
-def clear_memory_cache() -> dict:
-    """
-    Reset all in-process caches:
-      • _url_cache  — LRU scrape-result store
-      • _scraped_bloom — URL-seen Bloom filter
-
-    Returns a dict with counts of evicted entries.
-    """
-    evicted = len(_url_cache)
-    _url_cache._store.clear()
-    _scraped_bloom._bits = bytearray(_scraped_bloom._size // 8 + 1)
-    _policy_cache.clear()
-    logger.info("[CACHE] in-memory cache cleared: %d LRU entries evicted", evicted)
-    return {"lru_entries_evicted": evicted}
 
 
 # Public API
@@ -1357,15 +1187,19 @@ async def scrape_urls(
     if not filtered_urls:
         return []
 
-    # Batch pre-warm: one Supabase query for all URLs instead of N sequential
-    # queries inside the scheduler workers (one per URL).  Cache hits resolve
-    # instantly via the LRU fast path; misses proceed to live network fetch.
+    # One Supabase query for all URLs. Hits are used as-is; only misses are
+    # downloaded live (and written back to scrape_cache by _fetch_one_sync).
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(_scrape_executor, _db_cache_get_batch, filtered_urls)
+    cached = await loop.run_in_executor(_scrape_executor, _db_cache_get_many, filtered_urls)
 
     futures = []
     for url in filtered_urls:
-        futures.append(await _scheduler.submit(url, priority))
+        if url in cached:
+            ready: asyncio.Future = loop.create_future()
+            ready.set_result(cached[url])
+            futures.append(ready)
+        else:
+            futures.append(await _scheduler.submit(url, priority))
     total = len(futures)
 
     if on_done is None:

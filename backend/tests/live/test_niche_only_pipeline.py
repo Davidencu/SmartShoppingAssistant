@@ -460,7 +460,7 @@ class TestNicheQueriesWithExpectedResults:
     def _run(self, scenario: NicheScenario):
         """Run the full niche-only pipeline for a scenario, return ranked products."""
         from models.search import ChatMessage, IntentParams
-        from services import gemini_service, tavily_service, scraper_service, retailers_service
+        from services import gemini_service, tavily_service, scraper_service, retailers_service, scoring_service
         from routers.search import _build_search_query
         from services.scraper_service import is_likely_product_url
 
@@ -512,7 +512,7 @@ class TestNicheQueriesWithExpectedResults:
         if not usable:
             return intent, []
 
-        ranked = gemini_service.score_and_rank_products(
+        ranked = scoring_service.score_and_rank_products(
             usable,
             f"{params.preference or ''} {params.category or ''}".strip(),
             params.budget_max,
@@ -661,7 +661,7 @@ class TestMainstreamOnlyQueriesYieldZeroResults:
 
     def _run_niche_only(self, scenario: MainstreamOnlyScenario):
         from models.search import ChatMessage, IntentParams
-        from services import gemini_service, tavily_service, scraper_service, retailers_service
+        from services import gemini_service, tavily_service, scraper_service, retailers_service, scoring_service
         from services.retailers_service import country_name_to_iso
         from routers.search import _build_search_query
         from services.scraper_service import is_likely_product_url
@@ -709,7 +709,7 @@ class TestMainstreamOnlyQueriesYieldZeroResults:
         if not usable:
             return intent, tavily_results, []
 
-        ranked = gemini_service.score_and_rank_products(
+        ranked = scoring_service.score_and_rank_products(
             usable,
             f"{params.preference or ''} {params.category or ''}".strip(),
             params.budget_max,

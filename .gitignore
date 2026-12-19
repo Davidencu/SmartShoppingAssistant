@@ -10,3 +10,7 @@ build/
 .env.local
 .env.development.local
 
+
+# Database dumps contain real user data (emails, password hashes, sessions) — never commit
+data-backup.*
+*.dump.sql

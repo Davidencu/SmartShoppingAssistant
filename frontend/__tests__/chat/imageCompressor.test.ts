@@ -4,7 +4,7 @@ import { compressImage } from "@/lib/imageCompressor";
 
 const mockDrawImage = jest.fn();
 const mockToDataURL = jest.fn(() => "data:image/webp;base64,Y29tcHJlc3NlZA==");
-const mockGetContext = jest.fn(() => ({ drawImage: mockDrawImage }));
+const mockGetContext = jest.fn((): { drawImage: jest.Mock } | null => ({ drawImage: mockDrawImage }));
 
 let mockImgOnLoad: (() => void) | null = null;
 

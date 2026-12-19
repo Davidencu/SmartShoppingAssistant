@@ -37,6 +37,7 @@ _categories_by_domain: dict[str, frozenset[str]] = {}
 _proxy_domains: frozenset[str] = frozenset()
 _last_refresh: float = 0.0
 _TTL = 300.0  # seconds
+_RETRY_AFTER_FAILURE = 30.0  # seconds before retrying a failed DB refresh
 
 # ── Country name → ISO 3166-1 alpha-2 ────────────────────────────────────────
 _COUNTRY_TO_ISO: dict[str, str] = {
@@ -95,6 +96,8 @@ def _fetch_rows() -> list[dict]:
             .eq("is_active", True).execute().data or []
         )
     except Exception as exc:
+        if "category" not in str(exc).lower():
+            raise  # a network/database outage, not a missing column — let _refresh report it
         logger.warning(
             "[RETAILERS] category column unavailable (apply migration 011) — "
             "loading without category filtering: %s", exc,
@@ -138,6 +141,10 @@ def _refresh() -> None:
         )
     except Exception as exc:
         logger.warning("[RETAILERS] DB refresh failed (using cache/fallback): %s", exc)
+        # Retry in 30 s instead of on every lookup: the scorer asks for a shop's tier
+        # once per product, and a dead database would otherwise be hit each time.
+        with _LOCK:
+            _last_refresh = time.monotonic() - _TTL + _RETRY_AFTER_FAILURE
 
 
 def _ensure_fresh() -> None:
@@ -172,6 +179,18 @@ def _filter(domains: Iterable[str], categories: Iterable[str] | None) -> list[st
         if "general" in shop or shop & wanted:
             out.append(d)
     return out
+
+
+def get_retailer_tier(domain: str) -> str | None:
+    """Return 'niche' or 'mainstream' for a shop in supported_retailers, None if unknown.
+    Accepts a bare domain or a full URL. Used by the rule-based trust score."""
+    _ensure_fresh()
+    bare = _bare_domain(domain)
+    if any(bare in v for v in _niche_domains_by_country.values()):
+        return "niche"
+    if any(bare in v for v in _domains_by_country.values()):
+        return "mainstream"
+    return None
 
 
 def get_domain_categories(domain: str) -> frozenset[str]:

@@ -40,10 +40,8 @@ export function checkEmail(email: string) {
 export interface RegistrationData {
   email: string;
   phone: string;
-  street_address: string;
   city: string;
   state?: string;
-  postal_code: string;
   country: string;
 }
 

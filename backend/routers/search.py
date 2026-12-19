@@ -9,7 +9,10 @@ from starlette.concurrency import run_in_threadpool
 
 from models.search import ChatRequest, ChatResponse, IntentParams, Product, ProductScores
 from routers.auth import get_current_user, require_admin
-from services import cache_service, gemini_service, openai_router, retailers_service, scraper_service, tavily_service
+from services import (
+    cache_service, gemini_service, openai_router, retailers_service, scoring_service,
+    scraper_service, tavily_service,
+)
 from services.scraper_service import is_likely_product_url
 from services.supabase_service import get_supabase_admin
 
@@ -345,9 +348,19 @@ def _country_to_language(country: str) -> str:
     return _COUNTRY_LANGUAGE.get(country.strip().lower(), "English")
 
 
+_LANGUAGE_TO_ISO: dict[str, str] = {name: code for code, name in _ISO_TO_LANGUAGE.items()}
+
+
 def _t(lang: str, key: str, **kwargs) -> str:
-    """Translate a status message key, falling back to English."""
-    bucket = _STATUS_I18N.get(lang) or _STATUS_I18N["en"]
+    """
+    Translate a status message key, falling back to English.
+    `lang` is a language NAME ("Romanian", as used everywhere in the pipeline and
+    passed to Gemini) or an ISO 639-1 code ("ro"). _STATUS_I18N is keyed by code,
+    so names are converted first. Looking names up directly always fell through
+    to English.
+    """
+    code = _LANGUAGE_TO_ISO.get(lang, lang)
+    bucket = _STATUS_I18N.get(code) or _STATUS_I18N["en"]
     template = bucket.get(key) or _STATUS_I18N["en"].get(key, key)
     return template.format(**kwargs) if kwargs else template
 
@@ -672,7 +685,7 @@ async def _run_product_pipeline(
             "message": _t(user_language, "found_prods", n=n, s="s" if n != 1 else ""),
         })
 
-    # ── Phase 3: Gemini judge ─────────────────────────────────────────────
+    # ── Phase 3: rule-based scoring (no LLM call) ─────────────────────────
     if on_event:
         await on_event({"type": "status", "message": _t(user_language, "scoring")})
 
@@ -681,7 +694,7 @@ async def _run_product_pipeline(
         + (f" under {params.budget}" if params.budget else "")
     )
     ranked = await run_in_threadpool(
-        gemini_service.score_and_rank_products,
+        scoring_service.score_and_rank_products,
         contenders,
         search_description,
         params.budget_max,
@@ -692,25 +705,9 @@ async def _run_product_pipeline(
         user_language,
         community_picks or [],
     )
-    logger.info("[P3/GEMINI] returned %d ranked products", len(ranked))
+    logger.info("[P3/SCORING] returned %d ranked products", len(ranked))
 
-    valid_urls = {r["url"] for r in contenders}
-    before = len(ranked)
-    ranked = [
-        p for p in ranked
-        if (
-            p.get("url", "").startswith("http")
-            and "example.com" not in p.get("url", "")
-            and p.get("url") in valid_urls
-        )
-    ]
-    if len(ranked) < before:
-        logger.warning(
-            "[P4/GEMINI] dropped %d hallucinated URL(s), %d remain",
-            before - len(ranked), len(ranked),
-        )
-
-    # ── Phase 5: OpenAI sanity check ──────────────────────────────────────
+    # ── Phase 4: OpenAI sanity check ──────────────────────────────────────
     # A second model verifies each Gemini pick is the right product type
     # (e.g. user asked for bikes, result is a helmet). Fails open when
     # OpenAI is unavailable, so Gemini's ranking is returned unchanged.
@@ -756,7 +753,7 @@ def _save_chat_history(
 
 @router.post("/admin/clear-cache")
 async def clear_cache(current_user: dict = Depends(require_admin)):
-    """Wipe all cache layers (Supabase search_cache + in-process LRU/Bloom/lru_cache)."""
+    """Wipe all caches: Supabase search_cache + scrape_cache and the in-memory shop policy cache."""
     summary = await run_in_threadpool(cache_service.clear_all_caches)
     return {"cleared": True, "summary": summary}
 
@@ -939,12 +936,14 @@ async def chat(
                     collected_params.category or "",
                     collected_params.budget_max,
                     collected_params.budget_currency,
+                    country,
                 )
 
             if cached:
                 products = [Product(**p) for p in cached]
                 response = ChatResponse(
                     intent="SEARCH",
+                    reply=_t(detected_language, "results_header"),
                     products=products,
                     collected_params=collected_params,
                     from_cache=True,
@@ -1113,6 +1112,7 @@ async def chat(
                     collected_params.budget_currency,
                     collected_params.preference,
                     products_json,
+                    country,
                 ))
 
             response = ChatResponse(

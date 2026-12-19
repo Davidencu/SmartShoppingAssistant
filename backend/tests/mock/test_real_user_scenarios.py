@@ -5,9 +5,6 @@ All external API calls (Gemini, Tavily, Jina, Supabase) are mocked.
 
 Run with: pytest tests/mock/test_real_user_scenarios.py
 """
-import json
-
-import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 from tests.conftest import sse_result
@@ -18,7 +15,7 @@ CHAT_URL = "/search/chat"
 # Score helpers
 
 def _value_score(cost_eff, quality, logistics, trust) -> float:
-    from services.gemini_service import SCORE_WEIGHTS
+    from services.scoring_service import SCORE_WEIGHTS
     return round(
         cost_eff   * SCORE_WEIGHTS["cost_efficiency"]
         + quality  * SCORE_WEIGHTS["quality_confidence"]
@@ -62,14 +59,31 @@ def _rich_markdown(title: str, price: float, currency: str) -> str:
     )
 
 
+def _page(title, url, price, rating=None, reviews=0, currency="RON") -> dict:
+    """A product as the rule-based scorer sees it (for real_scoring=True tests)."""
+    return {"title": title, "url": url, "price": price, "currency": currency,
+            "rating": rating, "reviews": reviews}
+
+
+def _scraped_record(p: dict) -> dict:
+    """What scrape_urls would return for product `p`: page text + extracted facts."""
+    facts = {"name": p["title"], "price": float(p["price"]), "currency": p["currency"],
+             "availability": "In Stock"}
+    if p.get("rating"):
+        facts["rating"] = f"{p['rating']}/5 ({p.get('reviews', 0)} reviews)"
+    return {
+        "url": p["url"], "title": p["title"], "has_buy_button": True, "jsonld": facts,
+        "markdown": _rich_markdown(p["title"], p["price"], p["currency"]),
+    }
+
+
 def _mock_full_pipeline(mocker, intent_payload, products, real_scoring=False):
     """
     Mock every external call in the search pipeline.
 
-    real_scoring=False: score_and_rank_products itself is mocked to return `products`.
-    real_scoring=True:  only the raw Gemini call is mocked. It returns `products`
-                        reversed with value_score=0, so the real Python recompute,
-                        sort and rank-reassignment decide the final order.
+    real_scoring=False: score_and_rank_products is mocked to return `products` as-is.
+    real_scoring=True:  the real rule-based scorer runs on the scraped facts, and
+                        `products` holds _page(...) dicts in deliberately wrong order.
     """
     mocker.patch("services.openai_router.classify_intent_and_route", return_value=intent_payload)
     mocker.patch("services.gemini_service.classify_intent", return_value=intent_payload)
@@ -83,19 +97,10 @@ def _mock_full_pipeline(mocker, intent_payload, products, real_scoring=False):
         {"url": p["url"], "title": p["title"]} for p in products
     ])
     mocker.patch("services.scraper_service.scrape_urls", new=AsyncMock(return_value=[
-        {"url": p["url"], "markdown": _rich_markdown(p["title"], p["price"], p["currency"])}
-        for p in products
+        _scraped_record(p) for p in products
     ]))
-    if real_scoring:
-        scrambled = [dict(p, value_score=0.0) for p in reversed(products)]
-        gemini_resp = MagicMock()
-        gemini_resp.text = json.dumps({"ranked_products": scrambled})
-        mocker.patch(
-            "services.gemini_service._client.models.generate_content",
-            return_value=gemini_resp,
-        )
-    else:
-        mocker.patch("services.gemini_service.score_and_rank_products", return_value=products)
+    if not real_scoring:
+        mocker.patch("services.scoring_service.score_and_rank_products", return_value=products)
     mocker.patch("services.cache_service.save_cache")
 
 
@@ -132,12 +137,12 @@ def _clarify_intent(reply, collected=None):
 
 class TestScoreWeights:
     def test_weights_sum_to_one(self):
-        from services.gemini_service import SCORE_WEIGHTS
+        from services.scoring_service import SCORE_WEIGHTS
         assert abs(sum(SCORE_WEIGHTS.values()) - 1.0) < 1e-9
 
     def test_quality_price_ratio_dominates(self):
         """cost_efficiency + quality_confidence must account for ≥70% of the score."""
-        from services.gemini_service import SCORE_WEIGHTS
+        from services.scoring_service import SCORE_WEIGHTS
         qp_weight = SCORE_WEIGHTS["cost_efficiency"] + SCORE_WEIGHTS["quality_confidence"]
         assert qp_weight >= 0.70, f"Quality-price weight is only {qp_weight:.0%}"
 
@@ -164,119 +169,7 @@ class TestScoreWeights:
 
 # 2. Under-budget product scoring
 
-class TestUnderBudgetProductScoring:
-    """
-    Tests the Python-side score recomputation in gemini_service.score_and_rank_products.
-    Mocks _client.models.generate_content so we control what "Gemini" returns.
-    """
-
-    def _run_scoring(self, mocker, gemini_products, scraped=None):
-        response_mock = MagicMock()
-        response_mock.text = json.dumps({"ranked_products": gemini_products})
-        mocker.patch(
-            "services.gemini_service._client.models.generate_content",
-            return_value=response_mock,
-        )
-        from services.gemini_service import score_and_rank_products
-        return score_and_rank_products(
-            scraped or [{"url": p["url"], "markdown": "# Title\nPrice visible\nIn stock.", "title": p["title"]} for p in gemini_products],
-            "test search",
-            budget_max=1000.0,
-            budget_currency="RON",
-        )
-
-    def test_python_recomputes_value_score_regardless_of_gemini_value(self, mocker):
-        """Even if Gemini returns value_score=0.0, Python recomputes the correct number."""
-        raw = [{
-            "rank": 1, "title": "Cheap Phone", "url": "https://emag.ro/p",
-            "price": 499.0, "currency": "RON", "image_url": None,
-            "scores": {"cost_efficiency": 95, "quality_confidence": 72, "logistics": 75, "trust": 80},
-            "value_score": 0.0,  # Gemini returned garbage — Python must override
-            "reasoning": "Well below budget.",
-        }]
-        ranked = self._run_scoring(mocker, raw)
-        expected = _value_score(95, 72, 75, 80)
-        assert len(ranked) == 1
-        assert ranked[0]["value_score"] == expected
-        assert ranked[0]["value_score"] > 50
-
-    def test_half_budget_product_ranks_above_near_budget_product(self, mocker):
-        """
-        Headphones at 150 RON (half of 300 RON budget) should beat
-        headphones at 270 RON with better reviews, because the price gap matters more.
-        """
-        budget_headphones = {
-            "rank": 2, "title": "Budget Headphones", "url": "https://emag.ro/budget",
-            "price": 150.0, "currency": "RON", "image_url": None,
-            "scores": {"cost_efficiency": 95, "quality_confidence": 70, "logistics": 70, "trust": 72},
-            "value_score": 0.0, "reasoning": "150 RON, half the budget.",
-        }
-        premium_headphones = {
-            "rank": 1, "title": "Premium Headphones", "url": "https://emag.ro/premium",
-            "price": 270.0, "currency": "RON", "image_url": None,
-            "scores": {"cost_efficiency": 55, "quality_confidence": 88, "logistics": 80, "trust": 85},
-            "value_score": 0.0, "reasoning": "270 RON, near 300 RON ceiling.",
-        }
-        # Gemini incorrectly ranked the expensive one first
-        ranked = self._run_scoring(mocker, [premium_headphones, budget_headphones])
-        assert ranked[0]["title"] == "Budget Headphones", (
-            f"Under-budget product should rank first, got '{ranked[0]['title']}' "
-            f"(scores: {[(p['title'][:15], p['value_score']) for p in ranked]})"
-        )
-
-    def test_products_always_sorted_by_recomputed_score(self, mocker):
-        """After recomputation the list is always sorted descending by value_score."""
-        products = [
-            {"rank": 1, "title": "Mid", "url": "https://x.com/mid", "price": 500, "currency": "RON",
-             "image_url": None,
-             "scores": {"cost_efficiency": 70, "quality_confidence": 70, "logistics": 70, "trust": 70},
-             "value_score": 99.9, "reasoning": ""},
-            {"rank": 2, "title": "Best", "url": "https://x.com/best", "price": 200, "currency": "RON",
-             "image_url": None,
-             "scores": {"cost_efficiency": 100, "quality_confidence": 80, "logistics": 80, "trust": 80},
-             "value_score": 0.0, "reasoning": ""},
-            {"rank": 3, "title": "Worst", "url": "https://x.com/worst", "price": 950, "currency": "RON",
-             "image_url": None,
-             "scores": {"cost_efficiency": 30, "quality_confidence": 50, "logistics": 50, "trust": 50},
-             "value_score": 0.0, "reasoning": ""},
-        ]
-        ranked = self._run_scoring(mocker, products)
-        scores = [p["value_score"] for p in ranked]
-        assert scores == sorted(scores, reverse=True), f"Not sorted: {scores}"
-        assert ranked[0]["title"] == "Best"
-
-    def test_rank_numbers_reassigned_after_sort(self, mocker):
-        """rank field should be 1, 2, 3 after Python re-sorts, not Gemini's original order."""
-        products = [
-            {"rank": 3, "title": "Actually First", "url": "https://x.com/1", "price": 200,
-             "currency": "RON", "image_url": None,
-             "scores": {"cost_efficiency": 100, "quality_confidence": 80, "logistics": 80, "trust": 80},
-             "value_score": 0.0, "reasoning": ""},
-            {"rank": 1, "title": "Actually Second", "url": "https://x.com/2", "price": 600,
-             "currency": "RON", "image_url": None,
-             "scores": {"cost_efficiency": 70, "quality_confidence": 70, "logistics": 70, "trust": 70},
-             "value_score": 0.0, "reasoning": ""},
-            {"rank": 2, "title": "Actually Third", "url": "https://x.com/3", "price": 900,
-             "currency": "RON", "image_url": None,
-             "scores": {"cost_efficiency": 30, "quality_confidence": 50, "logistics": 50, "trust": 50},
-             "value_score": 0.0, "reasoning": ""},
-        ]
-        ranked = self._run_scoring(mocker, products)
-        assert [p["rank"] for p in ranked] == [1, 2, 3]
-        assert ranked[0]["title"] == "Actually First"
-
-    def test_score_clamped_to_0_100(self, mocker):
-        """Gemini sometimes returns out-of-range scores; they must be clamped."""
-        products = [{
-            "rank": 1, "title": "Item", "url": "https://x.com/item", "price": 100,
-            "currency": "RON", "image_url": None,
-            "scores": {"cost_efficiency": 120, "quality_confidence": -10, "logistics": 50, "trust": 50},
-            "value_score": 0.0, "reasoning": "",
-        }]
-        ranked = self._run_scoring(mocker, products)
-        s = ranked[0]["scores"]
-        assert s["cost_efficiency"] == 100.0
-        assert s["quality_confidence"] == 0.0
+# (Unit tests for the rule-based scorer live in test_scoring_service.py.)
 
 
 # 3. Common product search requests
@@ -336,12 +229,13 @@ class TestCommonProductRequests:
 
     def test_sony_headphones_noise_cancelling_under_1500_ron(self, client, mock_supabase, auth_token, mocker):
         """User: 'Sony WH-1000XM5 noise cancelling under 1500 RON'"""
-        # XM4 at 899 RON is well under budget: cost_eff=100 gives it the highest value_score.
-        # Real scoring runs; "Gemini" returns these in reverse order with value_score=0.
+        # The real rule-based scorer runs. Pages arrive in the wrong order on purpose.
+        # XM4 is far under budget (60%) with a strong rating, so it wins even though
+        # XM5 has the better rating; Bose is near the budget with the weakest rating.
         headphones = [
-            _product(1, "Sony WH-1000XM4",      "https://altex.ro/xm4",   899, "RON", 100, 88, 85, 97),
-            _product(2, "Sony WH-1000XM5",      "https://emag.ro/xm5",   1299, "RON",  88, 95, 85, 98),
-            _product(3, "Bose QuietComfort 45", "https://flanco.ro/bose-qc45", 1399, "RON",  72, 92, 80, 95),
+            _page("Bose QuietComfort 45", "https://flanco.ro/bose-qc45", 1399, 4.5, 200),
+            _page("Sony WH-1000XM5",      "https://emag.ro/xm5",         1299, 4.8, 500),
+            _page("Sony WH-1000XM4",      "https://altex.ro/xm4",         899, 4.6, 300),
         ]
         _mock_full_pipeline(
             mocker,
@@ -359,22 +253,29 @@ class TestCommonProductRequests:
         data = sse_result(resp)
         assert data["intent"] == "SEARCH"
         products = data["products"]
-        # Expected value_scores: XM4 93.25, XM5 91.0, Bose 82.5
         assert [p["title"] for p in products] == [
             "Sony WH-1000XM4", "Sony WH-1000XM5", "Bose QuietComfort 45",
         ]
-        assert products[0]["value_score"] == _value_score(100, 88, 85, 97)
+        assert products[0]["scores"]["cost_efficiency"] == 100.0  # ≤70% of budget
+        assert products[0]["value_score"] == _value_score(**{
+            "cost_eff": products[0]["scores"]["cost_efficiency"],
+            "quality": products[0]["scores"]["quality_confidence"],
+            "logistics": products[0]["scores"]["logistics"],
+            "trust": products[0]["scores"]["trust"],
+        })
         assert [p["rank"] for p in products] == [1, 2, 3]
+        # The reasoning is generated from the real facts, so it quotes the real price.
+        assert "899 RON" in products[0]["reasoning"]
 
     def test_asus_gaming_laptop_under_4000_ron(self, client, mock_supabase, auth_token, mocker):
         """User: 'ASUS gaming laptop 16GB RAM under 4000 RON'"""
-        # TUF (90 cost_eff, 85 quality) beats ROG Strix (78, 94) because the price advantage
-        # (cost_efficiency weight 40%) outweighs the quality gap on this balanced comparison.
-        # Real scoring runs; "Gemini" returns these in reverse order with value_score=0.
+        # The real rule-based scorer runs. ROG Strix has the best rating but sits at 95%
+        # of the budget; TUF is cheaper (75%) and still very well rated, so it wins.
+        # VivoBook is the cheapest but has a weaker rating from fewer reviews.
         laptops = [
-            _product(1, "ASUS TUF Gaming F15",   "https://altex.ro/tuf-f15-123456", 2999, "RON", 90, 85, 85, 94),
-            _product(2, "ASUS ROG Strix G15",    "https://emag.ro/rog-g15-234567",  3799, "RON", 78, 94, 85, 95),
-            _product(3, "ASUS VivoBook Pro 15", "https://emag.ro/vivo-pro15-345678",  2499, "RON", 95, 78, 80, 90),
+            _page("ASUS ROG Strix G15",   "https://emag.ro/rog-g15-234567",    3799, 4.8, 300),
+            _page("ASUS VivoBook Pro 15", "https://emag.ro/vivo-pro15-345678", 2499, 4.2, 80),
+            _page("ASUS TUF Gaming F15",  "https://altex.ro/tuf-f15-123456",   2999, 4.6, 400),
         ]
         _mock_full_pipeline(
             mocker,
@@ -390,8 +291,9 @@ class TestCommonProductRequests:
         assert resp.status_code == 200
         products = sse_result(resp)["products"]
         assert len(products) == 3
-        # Expected value_scores: TUF 87.9, ROG 86.35, VivoBook 86.3
-        assert products[0]["title"] == "ASUS TUF Gaming F15"
+        assert [p["title"] for p in products] == [
+            "ASUS TUF Gaming F15", "ASUS VivoBook Pro 15", "ASUS ROG Strix G15",
+        ]
         scores = [p["value_score"] for p in products]
         assert scores == sorted(scores, reverse=True)
         assert [p["rank"] for p in products] == [1, 2, 3]
@@ -854,7 +756,7 @@ class TestLocationFromSupabase:
             {"url": "https://emag.ro/asus-vivobook-123456", "markdown": _rich_markdown("ASUS Laptop", 1799, "RON")}
         ]))
 
-        score_mock = mocker.patch("services.gemini_service.score_and_rank_products", return_value=[
+        score_mock = mocker.patch("services.scoring_service.score_and_rank_products", return_value=[
             _product(1, "ASUS Laptop", "https://emag.ro/asus-vivobook-123456", 1799, "RON", 88, 82, 82, 90)
         ])
         mocker.patch("services.cache_service.save_cache")

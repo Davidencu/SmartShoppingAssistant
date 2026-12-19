@@ -1,0 +1,6 @@
+data: {"type": "status", "message": "Clasific\u0103m inten\u021bia..."}
+
+data: {"type": "status", "message": "Verific\u0103m cache-ul..."}
+
+data: {"type": "result", "data": {"intent": "SEARCH", "reply": "Iat\u0103 cele mai bune produse clasate dup\u0103 scorul de valoare:", "products": [{"rank": 1, "title": "Frigider Arctic AK60366M40NFMT", "url": "https://emag.ro/frigider-arctic-123456", "price": 1999.0, "currency": "RON", "image_url": null, "scores": {"cost_efficiency": 90.0, "quality_confidence": 80.0, "logistics": 75.0, "trust": 85.0}, "value_score": 84.5, "reasoning": "Pre\u021b bun, \u00een stoc, livrare rapid\u0103."}], "collected_params": {"category": "Frigider", "budget": "sub 2500 lei", "budget_max": 2500.0, "budget_currency": "RON", "preference": "congelator inclus"}, "from_cache": true, "fallback_message": null}}
+

@@ -1,9 +1,7 @@
 """
 Unit and integration tests for the research-agent features added in the latest sprint:
 
-  • _compress_markdown — signal-line extractor
   • _pick_contenders   — excluded_keywords + price_floor filters
-  • score normalization — 0-1 → 0-100 conversion in score_and_rank_products
   • Tavily global e-commerce whitelist
   • research_community_picks — Gemini Google-Search-grounded research agent
   • SSE pipeline integration — research phase streamed, query boosted, picks forwarded
@@ -21,55 +19,6 @@ import pytest
 from tests.conftest import sse_result, sse_statuses
 
 CHAT_URL = "/search/chat"
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 1. _compress_markdown — pure function, zero mocking required
-# ═══════════════════════════════════════════════════════════════════════════════
-
-class TestCompressMarkdown:
-    def _compress(self, md, max_chars=600):
-        from services.gemini_service import _compress_markdown
-        return _compress_markdown(md, max_chars)
-
-    def test_keeps_lines_with_numeric_content(self):
-        md = "Price: 1799 RON\nSome navigation menu\n4.7/5 stars"
-        out = self._compress(md)
-        assert "1799" in out
-        assert "4.7" in out
-
-    def test_keeps_lines_with_signal_keywords(self):
-        md = "Add to cart\nCookie policy blah blah blah\nFree shipping on orders"
-        out = self._compress(md)
-        assert "Add to cart" in out
-        assert "Free shipping on orders" in out
-        assert "Cookie policy" not in out
-
-    def test_drops_empty_lines(self):
-        md = "16GB RAM\n\n\nIn stock"
-        out = self._compress(md)
-        assert "\n\n" not in out
-
-    def test_drops_lines_over_160_chars(self):
-        long_line = "A" * 161 + " price 200"
-        short_line = "Price: 200 RON"
-        md = f"{long_line}\n{short_line}"
-        out = self._compress(md)
-        assert "A" * 161 not in out
-        assert short_line in out
-
-    def test_respects_max_chars(self):
-        md = "\n".join(f"Price: {i} RON" for i in range(100))
-        out = self._compress(md, max_chars=50)
-        assert len(out) <= 50
-
-    def test_empty_input_returns_empty_string(self):
-        assert self._compress("") == ""
-
-    def test_all_prose_returns_empty_string(self):
-        md = "Welcome to our store\nExplore our collection\nCookies improve your experience"
-        out = self._compress(md)
-        assert out == ""
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -152,92 +101,6 @@ class TestPickContenders:
         assert "https://shop.com/a" in urls
         assert "https://shop.com/c" in urls
         assert "https://shop.com/b" not in urls
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 3. Score normalization inside score_and_rank_products
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def _mock_ranked_response(scores: dict, value_score: float = 0.0) -> str:
-    return json.dumps({
-        "ranked_products": [{
-            "rank": 1,
-            "title": "Test Product",
-            "url": "https://amazon.com/test-product-p123",
-            "price": 299.0,
-            "currency": "USD",
-            "image_url": None,
-            "scores": scores,
-            "value_score": value_score,
-            "reasoning": "Good value.",
-        }]
-    })
-
-
-class TestScoreNormalization:
-    def _call_scorer(self, raw_scores, value_score=0.0):
-        scraped = [{
-            "url": "https://amazon.com/test-product-p123",
-            "markdown": _GOOD_MD,
-            "jsonld": {"price": 299.0},
-            "title": "Test Product",
-            "shipping_policy_url": "",
-            "return_policy_text": "",
-        }]
-        from services.gemini_service import score_and_rank_products
-        with patch("services.gemini_service._client") as mock_client:
-            resp = MagicMock()
-            resp.text = _mock_ranked_response(raw_scores, value_score)
-            mock_client.models.generate_content.return_value = resp
-            return score_and_rank_products(
-                scraped, "test product", 500.0, "USD", is_global=True
-            )
-
-    def test_0_to_1_scale_multiplied_by_100(self):
-        ranked = self._call_scorer(
-            {"cost_efficiency": 0.85, "quality_confidence": 0.90, "logistics": 0.70, "trust": 0.80}
-        )
-        assert len(ranked) == 1
-        s = ranked[0]["scores"]
-        assert s["cost_efficiency"] == pytest.approx(85.0, abs=1)
-        assert s["quality_confidence"] == pytest.approx(90.0, abs=1)
-
-    def test_already_0_to_100_scale_unchanged(self):
-        ranked = self._call_scorer(
-            {"cost_efficiency": 85, "quality_confidence": 90, "logistics": 70, "trust": 80}
-        )
-        assert len(ranked) == 1
-        s = ranked[0]["scores"]
-        assert s["cost_efficiency"] == pytest.approx(85.0, abs=1)
-
-    def test_mixed_scale_fractional_values_rescaled(self):
-        # logistics is 0-1 but others are 0-100 → only the fractional one rescales
-        ranked = self._call_scorer(
-            {"cost_efficiency": 85, "quality_confidence": 90, "logistics": 0.7, "trust": 80}
-        )
-        assert len(ranked) == 1
-        s = ranked[0]["scores"]
-        assert s["logistics"] == pytest.approx(70.0, abs=1)
-        assert s["cost_efficiency"] == pytest.approx(85.0, abs=1)
-
-    def test_value_score_always_recomputed_from_weights(self):
-        # LLM returns wrong value_score (0.855) — must be ignored and recomputed
-        ranked = self._call_scorer(
-            {"cost_efficiency": 80, "quality_confidence": 70, "logistics": 60, "trust": 50},
-            value_score=0.855,  # wrong — will be overwritten
-        )
-        expected = 80 * 0.40 + 70 * 0.35 + 60 * 0.15 + 50 * 0.10
-        assert len(ranked) == 1
-        assert ranked[0]["value_score"] == pytest.approx(expected, abs=0.5)
-
-    def test_scores_clamped_to_0_100(self):
-        ranked = self._call_scorer(
-            {"cost_efficiency": 120, "quality_confidence": -5, "logistics": 70, "trust": 80}
-        )
-        assert len(ranked) == 1
-        s = ranked[0]["scores"]
-        assert s["cost_efficiency"] == 100.0
-        assert s["quality_confidence"] == 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -477,7 +340,7 @@ def _mock_full_pipeline(mocker, mock_supabase, research_result=None, raises_rese
         new=AsyncMock(return_value=_SCRAPED),
     )
     mocker.patch(
-        "services.gemini_service.score_and_rank_products",
+        "services.scoring_service.score_and_rank_products",
         return_value=_RANKED_PRODUCTS,
     )
     mocker.patch("services.cache_service.save_cache")
@@ -561,7 +424,7 @@ class TestResearchPipelineIntegration:
         """score_and_rank_products must receive community_picks from the research result."""
         _mock_full_pipeline(mocker, mock_supabase)
         mock_scorer = mocker.patch(
-            "services.gemini_service.score_and_rank_products",
+            "services.scoring_service.score_and_rank_products",
             return_value=_RANKED_PRODUCTS,
         )
         client.post(

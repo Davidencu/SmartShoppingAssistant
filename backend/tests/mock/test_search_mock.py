@@ -254,7 +254,7 @@ class TestSearchPipeline:
             ),
         )
         mocker.patch(
-            "services.gemini_service.score_and_rank_products",
+            "services.scoring_service.score_and_rank_products",
             return_value=_SAMPLE_PRODUCTS,
         )
         mocker.patch("services.cache_service.save_cache")
@@ -339,7 +339,7 @@ class TestSearchPipeline:
                 return_value=[{"url": "https://emag.ro/laptopuri/test-product-model-p1", "markdown": "# Product\nPrice: 1799 RON\nBrand: ASUS\nRAM: 16GB DDR4\nProcessor: Intel Core i5\nStorage: 512GB SSD\nDisplay: 16-inch FHD\nIn stock. Free shipping. Rating: 4.5/5 from 320 reviews."}]
             ),
         )
-        mocker.patch("services.gemini_service.score_and_rank_products", return_value=[])
+        mocker.patch("services.scoring_service.score_and_rank_products", return_value=[])
         mocker.patch(
             "services.gemini_service.explain_no_results",
             return_value="Scorer found nothing. Try adjusting your criteria.",
@@ -424,7 +424,7 @@ class TestProductStructure:
             "services.scraper_service.scrape_urls",
             new=AsyncMock(return_value=[{"url": "https://emag.ro/laptopuri/cheap-budget-laptop-model", "markdown": _rich}]),
         )
-        mocker.patch("services.gemini_service.score_and_rank_products", return_value=[])
+        mocker.patch("services.scoring_service.score_and_rank_products", return_value=[])
         mocker.patch(
             "services.gemini_service.explain_no_results",
             return_value="No laptops found under 100 RON. Try increasing your budget.",
@@ -473,7 +473,7 @@ class TestProductStructure:
             headers={"Authorization": f"Bearer {auth_token}"},
         )
 
-        from services.gemini_service import SCORE_WEIGHTS
+        from services.scoring_service import SCORE_WEIGHTS
         products = sse_result(resp)["products"]
         p = products[0]
         expected = (
@@ -548,7 +548,7 @@ class TestExcludedUrls:
                 {"url": _URL_EMAG,   "markdown": _RICH_MARKDOWN},
             ]),
         )
-        mocker.patch("services.gemini_service.score_and_rank_products", return_value=_SAMPLE_PRODUCTS)
+        mocker.patch("services.scoring_service.score_and_rank_products", return_value=_SAMPLE_PRODUCTS)
         mocker.patch("services.cache_service.save_cache")
 
         resp = client.post(
@@ -586,7 +586,7 @@ class TestExcludedUrls:
             ]),
         )
         mocker.patch(
-            "services.gemini_service.score_and_rank_products",
+            "services.scoring_service.score_and_rank_products",
             return_value=_SAMPLE_PRODUCTS[1:],
         )
         mocker.patch("services.cache_service.save_cache")
@@ -675,7 +675,7 @@ class TestNoResultsClarify:
             "services.scraper_service.scrape_urls",
             new=AsyncMock(return_value=[{"url": "https://emag.ro/laptopuri/cheap-budget-laptop-model", "markdown": _RICH_MARKDOWN}]),
         )
-        mocker.patch("services.gemini_service.score_and_rank_products", return_value=[])
+        mocker.patch("services.scoring_service.score_and_rank_products", return_value=[])
 
     def test_no_results_returns_200_clarify(
         self, client, mock_supabase, auth_token, mocker
@@ -823,7 +823,7 @@ class TestGlobalFallback:
             ]),
         )
         mocker.patch(
-            "services.gemini_service.score_and_rank_products",
+            "services.scoring_service.score_and_rank_products",
             side_effect=[[], [_GLOBAL_PRODUCT]],
         )
         mocker.patch("services.cache_service.save_cache")
@@ -882,7 +882,7 @@ class TestGlobalFallback:
             ]),
         )
         mocker.patch(
-            "services.gemini_service.score_and_rank_products",
+            "services.scoring_service.score_and_rank_products",
             side_effect=[[], []],
         )
         mocker.patch(

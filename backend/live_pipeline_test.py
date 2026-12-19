@@ -30,7 +30,7 @@ for name in (
 logger = logging.getLogger("__main__")
 
 # ── imports ───────────────────────────────────────────────────────────────────
-from services import gemini_service, scraper_service, tavily_service
+from services import gemini_service, scoring_service, scraper_service, tavily_service
 from services.jsonld_service import build_facts_header
 from services.scraper_service import is_likely_product_url
 from services.openai_router import classify_intent_and_route
@@ -317,7 +317,7 @@ async def run_pipeline(
     ).strip()
 
     t0 = time.perf_counter()
-    ranked = gemini_service.score_and_rank_products(
+    ranked = scoring_service.score_and_rank_products(
         contenders,
         search_desc,
         budget_max,
