@@ -160,6 +160,8 @@ def _domain(url: str) -> str:
 def is_purchasable(record: dict) -> bool:
     """A page needs a positive purchase signal and no explicit negative one."""
     facts = record.get("jsonld") or {}
+    if facts.get("page_type") in ("listing", "other"):
+        return False  # a category, brand or marketing page, not one product
     avail = (facts.get("availability") or "").lower()
     if any(bad in avail for bad in _BAD_AVAILABILITY):
         return False

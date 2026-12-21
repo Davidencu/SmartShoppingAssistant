@@ -36,7 +36,7 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup
 from curl_cffi.requests import Session
 
-from services import shop_policy_cache
+from services import page_type, shop_policy_cache
 from services.jsonld_service import extract_bs4_facts, extract_jsonld_facts
 
 
@@ -621,6 +621,12 @@ def is_likely_product_url(url: str) -> bool:
         # (e.g. /rings/pearl, /rochii/rosie). Common non-product prefixes (blog, about, etc.)
         # are already blocked by the extended _CAT_PATH_RE above.
         if depth >= 2 and len(segments[-1]) >= 5:
+            # A two-word slug with no digit ("casti-telefon", "audio-technica",
+            # "laptop-gaming") is almost always a category or brand listing. Real
+            # product slugs carry a model number or three or more words.
+            last_tokens = [t for t in re.split(r"[-_]", segments[-1]) if t]
+            if len(last_tokens) == 2 and not any(ch.isdigit() for ch in segments[-1]):
+                return False
             logger.info("[GATEKEEPER] Allowed via standard depth+length: %s", url)
             return True
 
@@ -652,6 +658,19 @@ def is_likely_product_url(url: str) -> bool:
         return False
     except Exception:
         return True
+
+
+def _is_strong_product_url(url: str) -> bool:
+    """
+    Stricter than is_likely_product_url: used for links found INSIDE a page, where
+    navigation and footer links are mixed with real products. Needs a product path
+    prefix (/pd/, /product/, /p/1234) or an id/SKU in the URL.
+    """
+    if _JUNK_EXTENSIONS_RE.search(urlparse(url).path):
+        return False
+    if _CMS_PRODUCT_PATH_RE.search(url):
+        return True
+    return bool(_SKU_RE.search(url)) and is_likely_product_url(url)
 
 
 def is_cloudflare_challenge(html_content: str, status_code: int) -> bool:
@@ -803,6 +822,13 @@ def _parse_html(url: str, html: str) -> dict:
         if k not in jsonld:
             jsonld[k] = v
 
+    # Is this ONE product, or a listing / marketing page? Stored inside `jsonld`
+    # so it is saved to scrape_cache with the page (no extra column needed).
+    kind = page_type.classify_page(html, has_price=jsonld.get("price") is not None)
+    jsonld["page_type"] = kind
+    if kind == page_type.LISTING:
+        jsonld["listing_links"] = page_type.listing_links(html, url, _is_strong_product_url)
+
     # BS4 text extraction
     markdown = _extract_text_bs4(html)
     has_buy_button = _has_active_buy_button(html)
@@ -837,61 +863,77 @@ def _proxies() -> dict | None:
     return {"http": _proxy_url, "https": _proxy_url}
 
 
+_TLD_TO_PROXY_COUNTRY = {"uk": "gb"}  # IPRoyal uses ISO codes; the UK's TLD is not its ISO code
+
+
 def _country_for_url(url: str) -> str:
     """Map a URL's TLD to the 2-letter ISO country code used by the residential proxy."""
     tld = _extract_domain(url).rsplit(".", 1)[-1].lower()
-    return "us" if tld in ("com", "net", "org", "io", "co") else tld
+    if tld in ("com", "net", "org", "io", "co", "eu"):
+        return "us"
+    return _TLD_TO_PROXY_COUNTRY.get(tld, tld)
 
 
-def fetch_via_residential_proxy(target_url: str, target_country: str) -> str | None:
+def _build_proxy_url(country: str) -> str:
     """
-    Phase 2 Fallback: routes a dynamically generated URL through a location-matched
-    residential proxy with a fresh session ID and a Chrome TLS fingerprint.
+    Build a proxy URL with a fresh exit IP for one request.
 
-    Returns raw HTML on HTTP 200, None on any error or non-200 status.
-    The caller is responsible for running is_cloudflare_challenge() on the result.
-
-    IPRoyal supports two credential formats:
-      Format 1 (params in username): user_country-XX_session-YY:plainpass
-      Format 2 (params in password): user:pass_country-XX_session-YY
-
-    We detect which format is active by checking whether the stored password
-    already contains '_country-'. If so, use the static _proxy_url as-is
-    (Format 2); otherwise build the dynamic username (Format 1).
+    IPRoyal takes the targeting parameters in the PASSWORD:
+        user : base-password_country-XX_session-YYYYYYYY_lifetime-10m  @ host:port
+    Any country/session already stored in PROXY_PASSWORD is cut off, so every
+    request gets its own country and session instead of reusing one exit IP.
     """
-    if not (_proxy_host and _proxy_username and _proxy_password):
-        return None
+    base_password = _proxy_password.split("_country-", 1)[0]
+    session_id = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=8))
+    password = f"{base_password}_country-{country}_session-{session_id}_lifetime-10m"
+    return (
+        f"http://{quote(_proxy_username, safe='')}:{quote(password, safe='')}"
+        f"@{_proxy_host}:{_proxy_port}"
+    )
 
-    # Format 2: session/country params are embedded in the stored password —
-    # appending them to the username as well triggers HTTP 407.
-    if "_country-" in _proxy_password:
-        proxies = {"http": _proxy_url, "https": _proxy_url}
-    else:
-        # Format 1: params go in the username; password is plain.
-        session_id = random.randint(100_000, 999_999)
-        proxy_user = f"{_proxy_username}_country-{target_country}_session-{session_id}_lifetime-10m"
-        safe_password = quote(_proxy_password, safe='')
-        dyn_url = f"http://{proxy_user}:{safe_password}@{_proxy_host}:12000"
-        proxies = {"http": dyn_url, "https": dyn_url}
 
+def _proxy_fetch(target_url: str, target_country: str) -> tuple[str | None, str]:
+    """
+    Fetch a page through the residential proxy.
+
+    Returns (html, reason). html is None on failure and `reason` says why
+    ("not_configured", "http_407", "http_403", "timeout", ...). On success the
+    reason is "ok".
+    """
+    if not (_proxy_host and _proxy_port and _proxy_username and _proxy_password):
+        return None, "not_configured"
+
+    proxy_url = _build_proxy_url(target_country)
     try:
         with Session(impersonate="chrome120") as s:
             resp = s.get(
                 target_url,
-                proxies=proxies,
+                proxies={"http": proxy_url, "https": proxy_url},
                 timeout=(_PROXY_CONNECT_TIMEOUT, _PROXY_READ_TIMEOUT),
                 headers=_headers_for_url(target_url),
             )
-        if resp.status_code == 200:
-            return resp.text
-        logger.debug(
-            "[PROXY] country-%s returned HTTP %d for %s",
-            target_country, resp.status_code, target_url,
-        )
-        return None
     except Exception as exc:
-        logger.error("[PROXY FATAL ERROR] %s", repr(exc))
-        return None
+        text = str(exc).lower()
+        reason = "timeout" if ("timeout" in text or "timed out" in text) else "network_error"
+        logger.warning("[PROXY] %s (%s) %s — %s", reason, target_country, target_url, exc)
+        return None, reason
+
+    if resp.status_code == 200:
+        return resp.text, "ok"
+    logger.warning("[PROXY] HTTP %d (%s) %s", resp.status_code, target_country, target_url)
+    return None, f"http_{resp.status_code}"
+
+
+def fetch_via_residential_proxy(target_url: str, target_country: str) -> str | None:
+    """
+    Fetch a URL through a location-matched residential proxy with a fresh
+    session (new exit IP) and a Chrome TLS fingerprint.
+
+    Returns raw HTML on HTTP 200, None on any error or non-200 status.
+    The caller is responsible for running is_cloudflare_challenge() on the result.
+    """
+    html, _reason = _proxy_fetch(target_url, target_country)
+    return html
 
 
 def _fetch_direct_sync(url: str, domain: str) -> dict:
@@ -979,9 +1021,10 @@ def _fetch_direct_sync(url: str, domain: str) -> dict:
         # chrome120 bypasses DataDome (Decathlon, SportsDirect, etc.); country-matched
         # session ID routes through a residential IP in the target market.
         country = _country_for_url(url)
-        html = fetch_via_residential_proxy(url, country) or ""
+        html, proxy_reason = _proxy_fetch(url, country)
+        html = html or ""
         if not html:
-            logger.warning("[FETCH-FAIL] proxy_non_200 %s", url)
+            logger.warning("[FETCH-FAIL] proxy_%s %s", proxy_reason, url)
             blocked = True
         elif is_cloudflare_challenge(html, 200):
             logger.warning("[FETCH-FAIL] cloudflare_challenge (proxy) %s", url)
@@ -995,7 +1038,10 @@ def _fetch_direct_sync(url: str, domain: str) -> dict:
 
     result = _parse_html(url, html)
     if not blocked and not cf_challenge:
-        logger.info("[WATERFALL] Success 200 OK via curl_cffi direct: %s", url) # Add this line
+        logger.info(
+            "[WATERFALL] Success 200 OK via %s: %s",
+            "proxy" if escalate else "direct", url,
+        )
     if cf_challenge:
         result["_cf_challenge"] = True
     if blocked:

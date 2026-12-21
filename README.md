@@ -255,7 +255,7 @@ SmartShop asks a search engine built for AI tools (Tavily) for product pages, **
 
 Specialty shops come first because their pages are easier to read and they often stock things the big shops don't.
 
-Pages that clearly aren't one product (category pages, search results, blog posts) are discarded before anything is downloaded.
+Pages that clearly aren't one product (category pages, search results, blog posts) are discarded before anything is downloaded. If the search names specific models (for example "Sony WH-CH720N"), those are searched one by one, because a model name leads to the product page while a general term leads to a category page.
 
 ### ⑤ Reading the pages
 
@@ -474,8 +474,10 @@ Reading a shop's page automatically is called **scraping**. Many shops dislike i
 
 - **Fetching:** `curl_cffi` with six impersonation profiles (`chrome131`, `chrome124`, `chrome120`, `chrome116`, `chrome110`, `edge101`), chosen per domain by an MD5 hash, with hand-picked overrides for some sites. Timeouts: 5 s connect + 10 s read directly, 8 s + 15 s through the proxy, 8 s for the archive.
 - **Escalation to the proxy:** HTTP 403, 429 or 503, or a soft block (under 5 KB, or 5 to 15 KB with no JSON-LD / `__NEXT_DATA__` / Vue state). Shops with `requires_proxy = TRUE` or listed in `hostile_domains` skip the direct attempt. Other statuses (for example eMAG's 511) are treated as final.
-- **Proxy:** IPRoyal (`geo.iproyal.com:12321`). Without proxy settings, a blocked page is simply marked blocked.
-- **Product-page filter:** `is_likely_product_url()` rejects category, search, filter, blog and account URLs with a multilingual pattern list. It accepts URLs with a SKU/ID, a CMS product prefix (`/products/`, `/pd/`, `/dp/`, `/p/1234`), or enough path depth and a descriptive slug.
+- **Proxy:** IPRoyal (`geo.iproyal.com:12321`). The country and a random session are put in the *password* (`password_country-ro_session-xxxx_lifetime-10m`), so every request gets a fresh exit IP in the shop's country. Anything already after `_country-` in `PROXY_PASSWORD` is replaced. Without proxy settings, a blocked page is simply marked blocked. A failed proxy visit is logged with its real reason (`proxy_http_407`, `proxy_timeout`, ...).
+- **Page-type check** (`services/page_type.py`): after download, a page is classed as `product` (Schema.org Product, `og:type` product, or Product microdata), `listing` (ItemList / CollectionPage, or 15+ prices with no Product data), `other` (no Product data, no price, `og:type` website or article) or `unknown`. Listing and other pages are never shown as products. The result is stored in the page's `jsonld` field, so it is also saved in `scrape_cache`.
+- **Listing expansion:** when a search hit turns out to be a listing page, up to 3 product links from it (8 in total per search) are downloaded and judged instead. Links come from the page's ItemList data first, then from links that carry a product prefix or ID. One level only.
+- **Product-page filter:** `is_likely_product_url()` rejects category, search, filter, blog and account URLs with a multilingual pattern list. It accepts URLs with a SKU/ID, a CMS product prefix (`/products/`, `/pd/`, `/dp/`, `/p/1234`), or enough path depth and a descriptive slug. A two-word slug with no digit (`/casti-telefon/audio-technica`) is rejected as a likely category or brand page.
 - **Extraction:** `extract_jsonld_facts` (Schema.org JSON-LD and microdata) and `extract_bs4_facts` (Open Graph tags, `itemprop`, `aria-label` star ratings, `data-price`). JSON-LD wins when they disagree.
 - **Buy buttons:** forms are reduced to the text of their *enabled* buttons. Disabled "Add to cart" buttons count as an out-of-stock signal.
 - **Delivery and returns:** delivery time and shipping cost come from the page's structured data when present. Once per shop the scraper also finds the footer's returns page and stores its text for the trust score.

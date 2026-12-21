@@ -438,6 +438,10 @@ def _pick_contenders(
         md_head = (s.get("markdown") or "")[:1500].lower()
         return not any(sig in md_head for sig in _OUT_OF_STOCK_SIGNALS)
 
+    def _single_product(s: dict) -> bool:
+        """Reject listing pages and marketing/blog pages (see services/page_type.py)."""
+        return (s.get("jsonld") or {}).get("page_type") not in ("listing", "other")
+
     def _in_budget(s: dict) -> bool:
         if not budget_max:
             return True
@@ -492,6 +496,7 @@ def _pick_contenders(
         s for s in scraped
         if (
             len(s.get("markdown") or "") > 200
+            and _single_product(s)
             and _available(s)
             and _in_budget(s)
             and _above_floor(s)
@@ -506,6 +511,30 @@ def _pick_contenders(
         )
     candidates.sort(key=_richness, reverse=True)
     return candidates[:n]
+
+
+_EXPAND_PER_LISTING = 3
+_EXPAND_TOTAL = 8
+
+
+def _listing_expansion_urls(scraped: list[dict], exclude: set[str]) -> list[str]:
+    """Product links found on scraped listing pages, capped per page and in total."""
+    out: list[str] = []
+    for s in scraped:
+        jld = s.get("jsonld") or {}
+        if jld.get("page_type") != "listing":
+            continue
+        taken = 0
+        for link in jld.get("listing_links") or []:
+            if link in exclude or link in out:
+                continue
+            out.append(link)
+            taken += 1
+            if taken >= _EXPAND_PER_LISTING or len(out) >= _EXPAND_TOTAL:
+                break
+        if len(out) >= _EXPAND_TOTAL:
+            break
+    return out
 
 
 def _build_search_query(
@@ -659,6 +688,13 @@ async def _run_product_pipeline(
     )
     for s in scraped:
         s["title"] = url_to_title.get(s["url"], "")
+
+    # A search hit that turned out to be a category page is not wasted: follow
+    # the product links found on it (one level only) and scrape those instead.
+    extra_urls = _listing_expansion_urls(scraped, exclude=set(urls) | (excluded_urls or set()))
+    if extra_urls:
+        logger.info("[P2/EXPAND] following %d product link(s) from listing pages", len(extra_urls))
+        scraped.extend(await scraper_service.scrape_urls(extra_urls))
 
     contenders = _pick_contenders(
         scraped, params.budget_max,
