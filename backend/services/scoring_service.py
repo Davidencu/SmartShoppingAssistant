@@ -299,9 +299,10 @@ def score_and_rank_products(
     is_global: bool = False,
     user_language: str = "English",
     community_picks: list[str] | None = None,
+    limit: int = 3,
 ) -> list[dict]:
     """
-    Score every contender with fixed rules and return the best 3, ranked.
+    Score every contender with fixed rules and return the best `limit` (default 3), ranked.
     Output items have the shape the router and frontend expect:
       rank, title, url, price, currency, image_url, scores{4}, value_score, reasoning
     Runs synchronously and does no I/O beyond the in-memory shop list.
@@ -379,4 +380,4 @@ def score_and_rank_products(
         len(ranked), dropped or "none",
         [(p["title"][:30], p["value_score"]) for p in ranked[:3]],
     )
-    return ranked[:3]
+    return ranked[:limit]

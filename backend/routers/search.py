@@ -9,6 +9,8 @@ from starlette.concurrency import run_in_threadpool
 
 from models.search import ChatRequest, ChatResponse, IntentParams, Product, ProductScores
 from routers.auth import get_current_user, require_admin
+from core.config import settings
+from services import catalog_pipeline, catalog_service, serpapi_service
 from services import (
     cache_service, gemini_service, openai_router, retailers_service, scoring_service,
     scraper_service, tavily_service,
@@ -453,15 +455,15 @@ def _pick_contenders(
         except (TypeError, ValueError):
             return True
 
-    def _above_floor(s: dict) -> bool:
+    def _above_floor(s: dict, floor: float | None) -> bool:
         """Drop products priced below the minimum realistic floor (accessories / toys)."""
-        if not price_floor:
+        if not floor:
             return True
         price = (s.get("jsonld") or {}).get("price")
         if price is None:
             return True  # price unknown — keep; Gemini will score appropriately
         try:
-            return float(str(price).replace(",", ".")) >= price_floor
+            return float(str(price).replace(",", ".")) >= floor
         except (TypeError, ValueError):
             return True
 
@@ -492,17 +494,28 @@ def _pick_contenders(
         if jld.get("name"):    score += 1_000
         return score
 
-    candidates = [
-        s for s in scraped
-        if (
-            len(s.get("markdown") or "") > 200
-            and _single_product(s)
-            and _available(s)
-            and _in_budget(s)
-            and _above_floor(s)
-            and _right_category(s)
-        )
-    ]
+    def _select(floor: float | None) -> list[dict]:
+        return [
+            s for s in scraped
+            if (
+                (len(s.get("markdown") or "") > 200 or s.get("_catalog"))
+                and _single_product(s)
+                and _available(s)
+                and _in_budget(s)
+                and _above_floor(s, floor)
+                and _right_category(s)
+            )
+        ]
+
+    candidates = _select(price_floor)
+    if price_floor and len(candidates) < _RESULTS_SHOWN:
+        # The floor is the intent model's guess. When it leaves too few products,
+        # halve it instead of showing one or two results.
+        relaxed = _select(price_floor * 0.5)
+        if len(relaxed) > len(candidates):
+            logger.info("[CONTENDER] price floor %.0f left %d product(s); relaxed to %.0f → %d",
+                        price_floor, len(candidates), price_floor * 0.5, len(relaxed))
+            candidates = relaxed
     dropped = len(scraped) - len(candidates)
     if dropped:
         logger.info(
@@ -513,6 +526,10 @@ def _pick_contenders(
     return candidates[:n]
 
 
+_RESULTS_SHOWN = 3      # products shown to the user
+_SANITY_SPARES = 5      # extra scored candidates that can replace rejected picks
+_SPECIALTY_TOLERANCE = 10.0   # a specialty-shop product may take the last slot if within this many points
+_MAINSTREAM_MAX_URLS = 18     # pages downloaded from big shops per search (bounds proxy traffic)
 _EXPAND_PER_LISTING = 3
 _EXPAND_TOTAL = 8
 
@@ -576,16 +593,43 @@ async def _run_product_pipeline(
     no_global_supplement: bool = False,
     shop_categories: frozenset[str] | None = None,
 ) -> list[dict]:
+    """One pass over one set of shops: collect pages, then rank them."""
+    scraped = await _collect_pages(
+        query, params, local_domains, excluded_urls,
+        is_global=is_global, on_event=on_event, user_language=user_language,
+        specific_models=specific_models, no_global_supplement=no_global_supplement,
+        shop_categories=shop_categories,
+    )
+    return await _rank_pages(
+        scraped, params, city, country,
+        is_global=is_global, on_event=on_event, user_language=user_language,
+        excluded_keywords=excluded_keywords, price_floor=price_floor,
+        community_picks=community_picks,
+    )
+
+
+async def _collect_pages(
+    query: str,
+    params: IntentParams,
+    local_domains: list[str] | None,
+    excluded_urls: set[str] | None = None,
+    is_global: bool = False,
+    on_event=None,
+    user_language: str = "English",
+    specific_models: list[str] | None = None,
+    no_global_supplement: bool = False,
+    shop_categories: frozenset[str] | None = None,
+    max_urls: int | None = None,
+) -> list[dict]:
     """
-    3-phase pipeline:
+    Phases 1-2 of a pass: find product pages and download them.
 
-    Phase 1 — Tavily radar: cast a wide net (~25 URLs).
-    Phase 2 — curl_cffi scrape + contender filter: parallel-scrape all URLs,
-              drop out-of-stock / over-budget pages → top 10 contenders.
-    Phase 3 — Gemini judge: 40-point scoring matrix → top 3 ranked products.
+    Phase 1 — Tavily: search the given shops (once per model name when
+              `specific_models` is set), then drop category/listing URLs.
+    Phase 2 — Scrape every URL in parallel; listing pages are followed one level.
 
-    Returns [] on any soft or hard failure — callers handle the empty case.
-    on_event: optional async callable(dict) — receives status events during each phase.
+    max_urls caps how many URLs are downloaded, which bounds proxy traffic.
+    Returns the scraped page records (not yet filtered or scored), or [].
     """
     # ── Phase 1: Tavily radar ──────────────────────────────────────────────
     if on_event:
@@ -658,9 +702,13 @@ async def _run_product_pipeline(
         logger.warning("[P1/TAVILY] no URLs passed filters — returning empty")
         return []
 
+    if max_urls and len(tavily_results) > max_urls:
+        logger.info("[P1/TAVILY] capping %d URLs to %d", len(tavily_results), max_urls)
+        tavily_results = tavily_results[:max_urls]
+
     url_to_title = {r["url"]: r.get("title", "") for r in tavily_results}
 
-    # ── Phase 2: curl_cffi scrape + contender filter ──────────────────────
+    # ── Phase 2: curl_cffi scrape ─────────────────────────────────────────
     urls = [r["url"] for r in tavily_results]
 
     if on_event:
@@ -696,6 +744,58 @@ async def _run_product_pipeline(
         logger.info("[P2/EXPAND] following %d product link(s) from listing pages", len(extra_urls))
         scraped.extend(await scraper_service.scrape_urls(extra_urls))
 
+    return scraped
+
+
+def _reserve_specialty_slot(
+    approved: list[dict],
+    niche_domains: set[str],
+    shown: int = _RESULTS_SHOWN,
+    tolerance: float = _SPECIALTY_TOLERANCE,
+) -> list[dict]:
+    """
+    Choose the `shown` products to display, keeping a slot for a specialty shop.
+
+    `approved` holds every product the double-check accepted, best first. If none of
+    the top `shown` comes from a specialty shop, the best specialty product replaces
+    the last one, but only when its score is within `tolerance` points of it.
+    """
+    top = approved[:shown]
+    if not niche_domains or len(approved) <= shown:
+        return top
+
+    def _is_niche(p: dict) -> bool:
+        host = (urlparse(p.get("url", "")).hostname or "").removeprefix("www.")
+        return host in niche_domains or any(host.endswith("." + d) for d in niche_domains)
+
+    if any(_is_niche(p) for p in top):
+        return top
+    best_niche = next((p for p in approved[shown:] if _is_niche(p)), None)
+    if best_niche and top and top[-1]["value_score"] - best_niche["value_score"] <= tolerance:
+        return top[:-1] + [best_niche]
+    return top
+
+
+async def _rank_pages(
+    scraped: list[dict],
+    params: IntentParams,
+    city: str,
+    country: str,
+    is_global: bool = False,
+    on_event=None,
+    user_language: str = "English",
+    excluded_keywords: list[str] | None = None,
+    price_floor: float | None = None,
+    community_picks: list[str] | None = None,
+    niche_domains: set[str] | None = None,
+) -> list[dict]:
+    """
+    Phases 3-5: filter the downloaded pages, score them and double-check the picks.
+
+    Contender filter, rule-based scoring (top 8), OpenAI product-type check (rejected
+    picks are replaced by the next best), then the top 3 with a slot kept for a
+    specialty shop when `niche_domains` is given. Returns [] when nothing survives.
+    """
     contenders = _pick_contenders(
         scraped, params.budget_max,
         excluded_keywords=excluded_keywords,
@@ -740,13 +840,16 @@ async def _run_product_pipeline(
         is_global,
         user_language,
         community_picks or [],
+        limit=_RESULTS_SHOWN + _SANITY_SPARES,
     )
     logger.info("[P3/SCORING] returned %d ranked products", len(ranked))
 
     # ── Phase 4: OpenAI sanity check ──────────────────────────────────────
-    # A second model verifies each Gemini pick is the right product type
-    # (e.g. user asked for bikes, result is a helmet). Fails open when
-    # OpenAI is unavailable, so Gemini's ranking is returned unchanged.
+    # A second model verifies each pick is the right product type (e.g. user
+    # asked for headphones, result is a headset or earbuds). Rejected picks are
+    # replaced by the next best approved ones from the spare candidates, so the
+    # user still gets up to _RESULTS_SHOWN products. Fails open when OpenAI is
+    # unavailable.
     if ranked:
         ranked = await run_in_threadpool(
             openai_router.sanity_check_products,
@@ -756,8 +859,174 @@ async def _run_product_pipeline(
         )
         if not ranked:
             logger.warning("[P5/SANITY] all products denied — treating as no results")
+        else:
+            ranked = _reserve_specialty_slot(ranked, niche_domains or set())
+            for n, p in enumerate(ranked, 1):
+                p["rank"] = n
 
     return ranked
+
+
+_SERPAPI_LANGUAGE = {"ro": "ro", "de": "de", "fr": "fr", "it": "it", "es": "es", "pl": "pl", "hu": "hu"}
+_UNVERIFIED_NOTE = {
+    "ro": " Prețul vine de la Google Shopping; pagina magazinului nu a putut fi verificată acum.",
+    "en": " Price from Google Shopping; the shop page could not be checked just now.",
+}
+_MAX_STALE_RECHECKS = 12   # shop pages re-downloaded while a user waits
+
+
+def _catalog_enabled(country_code: str, search_globally: bool) -> bool:
+    """The catalog flow needs a SerpApi key, a known country and a country-scoped search."""
+    if settings.data_source.strip().lower() == "scraper":
+        return False
+    return bool(country_code) and not search_globally and serpapi_service.is_configured()
+
+
+async def _rank_catalog_items(
+    items: list[dict], params: IntentParams, city: str, country: str,
+    excluded_urls: set[str] | None, **rank_kwargs,
+) -> list[dict]:
+    """Turn catalog offers into records, rank them like scraped pages, and say so in
+    the answer when a price could not be checked on the shop's page."""
+    items = [it for it in items if it["offer"]["url"] not in (excluded_urls or set())]
+    records = [catalog_service.item_to_record(it) for it in items]
+    if not records:
+        return []
+    ranked = await _rank_pages(records, params, city, country, **rank_kwargs)
+    unverified = {r["url"] for r in records if r.get("_unverified")}
+    note = _UNVERIFIED_NOTE.get(_LANGUAGE_TO_ISO.get(rank_kwargs.get("user_language", "English"), "en"),
+                                _UNVERIFIED_NOTE["en"])
+    for p in ranked:
+        if p.get("url") in unverified:
+            p["reasoning"] = (p.get("reasoning") or "").rstrip() + note
+    offer_ids = [r["_offer_id"] for r in records if r["url"] in {p.get("url") for p in ranked}]
+    await run_in_threadpool(catalog_service.mark_shown, offer_ids)
+    return ranked
+
+
+async def _run_catalog_flow(
+    query_text: str, params: IntentParams, city: str, country: str, country_code: str,
+    embedding: list[float] | None, excluded_urls: set[str] | None, on_event=None,
+    user_language: str = "English", excluded_keywords: list[str] | None = None,
+    price_floor: float | None = None, community_picks: list[str] | None = None,
+) -> list[dict]:
+    """
+    Catalog-first search.
+
+      known query → read its products from the catalog, re-check stale shop pages
+                    with the scraper (no SerpApi call), rank
+      new query   → 1 SerpApi search + product lookups for direct shop links, scrape
+                    those pages, save everything to the catalog, rank
+
+    Returns [] when the catalog can't answer (SerpApi unavailable or nothing valid), so
+    the caller can fall back to the scraper pipeline.
+    """
+    key = catalog_service.normalize_query(query_text)
+    if not key:
+        return []
+    rank_kwargs = dict(
+        is_global=False, on_event=on_event, user_language=user_language,
+        excluded_keywords=excluded_keywords, price_floor=price_floor,
+        community_picks=community_picks,
+    )
+
+    # ── Known query: no SerpApi call ────────────────────────────────────
+    known = await run_in_threadpool(
+        catalog_service.find_query, key, embedding, country, settings.catalog_query_max_age_hours
+    )
+    if known:
+        items = await run_in_threadpool(catalog_service.get_catalog_items, known["product_ids"])
+        stale = catalog_service.stale_items(items, settings.catalog_stale_after_hours)[:_MAX_STALE_RECHECKS]
+        if stale:
+            logger.info("[CATALOG] known query %r: re-checking %d stale offer(s)", key, len(stale))
+            await catalog_pipeline.refresh_items(stale, use_cache=False)
+            items = await run_in_threadpool(catalog_service.get_catalog_items, known["product_ids"])
+        ranked = await _rank_catalog_items(items, params, city, country, excluded_urls, **rank_kwargs)
+        if ranked:
+            await run_in_threadpool(catalog_service.touch_query, known["id"])
+            return ranked
+        logger.info("[CATALOG] known query %r gave no valid product; trying discovery", key)
+
+    # ── New query: SerpApi discovery ────────────────────────────────────
+    allowed = set(retailers_service.get_domains_for_country(country_code, frozenset()) or [])
+    allowed |= set(retailers_service.get_global_domains(frozenset()) or [])
+    found = await catalog_pipeline.discover(
+        query_text, country_code, _SERPAPI_LANGUAGE.get(country_code.lower(), "en"),
+        allowed, params.budget_max, params.budget_currency,
+    )
+    if not found:
+        return []
+    product_ids = await run_in_threadpool(catalog_service.save_discovery, key, country, embedding, found)
+    if not product_ids:
+        return []
+    items = await run_in_threadpool(catalog_service.get_catalog_items, product_ids)
+    await catalog_pipeline.verify_items(items)
+    items = await run_in_threadpool(catalog_service.get_catalog_items, product_ids)
+    return await _rank_catalog_items(items, params, city, country, excluded_urls, **rank_kwargs)
+
+
+async def _run_parallel_passes(
+    query: str,
+    params: IntentParams,
+    city: str,
+    country: str,
+    *,
+    niche: list[str] | None,
+    mainstream: list[str] | None,
+    run_mainstream: bool,
+    excluded_urls: set[str] | None = None,
+    on_event=None,
+    user_language: str = "English",
+    excluded_keywords: list[str] | None = None,
+    price_floor: float | None = None,
+    community_picks: list[str] | None = None,
+    specific_models: list[str] | None = None,
+    shop_categories: frozenset[str] | None = None,
+) -> list[dict]:
+    """
+    Search specialty (niche) shops and local mainstream shops at the same time,
+    merge every downloaded page, then filter, score and double-check once.
+
+    The mainstream side is capped at _MAINSTREAM_MAX_URLS pages to bound proxy
+    traffic. A side that fails or finds nothing does not stop the other one.
+    """
+    common = dict(
+        excluded_urls=excluded_urls, is_global=False, on_event=on_event,
+        user_language=user_language, specific_models=specific_models,
+        no_global_supplement=True, shop_categories=shop_categories,
+    )
+    jobs: list = []
+    if niche:
+        jobs.append(_collect_pages(query, params, niche, **common))
+    if run_mainstream:
+        jobs.append(_collect_pages(query, params, mainstream, max_urls=_MAINSTREAM_MAX_URLS, **common))
+    if not jobs:
+        return []
+
+    outcomes = await asyncio.gather(*jobs, return_exceptions=True)
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            logger.warning("[PARALLEL] one side failed: %r", outcome)
+            continue
+        for page in outcome:
+            if page.get("url") not in seen:
+                seen.add(page.get("url"))
+                merged.append(page)
+    logger.info(
+        "[PARALLEL] niche=%s mainstream=%s → %d pages merged",
+        len(niche or []), len(mainstream or []) if run_mainstream else "off", len(merged),
+    )
+    if not merged:
+        return []
+
+    return await _rank_pages(
+        merged, params, city, country,
+        is_global=False, on_event=on_event, user_language=user_language,
+        excluded_keywords=excluded_keywords, price_floor=price_floor,
+        community_picks=community_picks, niche_domains=set(niche or []),
+    )
 
 
 # Sync helpers (called via run_in_threadpool or asyncio.create_task)
@@ -1019,12 +1288,11 @@ async def chat(
             except Exception as _research_exc:
                 logger.warning("[RESEARCH] phase failed, continuing without: %s", _research_exc)
 
-            # ── 5. Niche-first pipeline ─────────────────────────────────────
-            # 5a. Local niche + global niche combined.
-            # Niche/mid-market sites have lighter anti-bot measures and richer
-            # JSON-LD — combining both geographies maximises coverage without
-            # touching proxy-required mainstream domains.
-            ranked: list[dict] = []
+            # ── 5. Specialty + local mainstream shops, searched in parallel ──
+            # Specialty (niche) shops have lighter anti-bot measures and richer
+            # JSON-LD; mainstream shops have far more stock. Both are searched
+            # at the same time and ranked together, so one thin side no longer
+            # leaves the user with one or two results.
             global_niche = retailers_service.get_global_niche_domains(shop_categories)
             if search_globally:
                 combined_niche: list[str] | None = global_niche or None
@@ -1032,30 +1300,46 @@ async def chat(
                 combined_niche = list(dict.fromkeys(
                     (niche_domains or []) + global_niche
                 )) or None
+            niche_set = set(combined_niche or [])
+            if search_globally:
+                run_mainstream, local_mainstream = False, None
+            else:
+                local_mainstream = [d for d in (local_domains or []) if d not in niche_set]
+                if local_mainstream:
+                    run_mainstream = True
+                elif not combined_niche:
+                    # No specialty shops known: search the local shops list as it is
+                    # (None = no shop restriction, as before).
+                    run_mainstream, local_mainstream = True, local_domains
+                else:
+                    run_mainstream = False
 
-            if combined_niche:
-                ranked = await _run_product_pipeline(
-                    deterministic_query, collected_params, city, country, combined_niche,
-                    excluded_urls or None, is_global=False,
-                    on_event=emit, user_language=detected_language,
-                    excluded_keywords=excluded_keywords or None,
-                    price_floor=price_floor,
-                    community_picks=community_picks or None,
-                    specific_models=specific_models,
-                    no_global_supplement=True,
-                    shop_categories=shop_categories,
-                )
+            ranked: list[dict] = []
 
-            # 5b. Local mainstream when niche pass returns nothing.
-            # Only relevant for country-scoped searches; global searches skip
-            # straight to the global mainstream fallback below.
-            if not ranked and not search_globally:
-                if combined_niche:
-                    await emit({"type": "status",
-                                "message": _t(detected_language, "mainstream_try")})
-                ranked = await _run_product_pipeline(
-                    deterministic_query, collected_params, city, country, local_domains,
-                    excluded_urls or None, is_global=False,
+            # Catalog first (SerpApi discovery for new queries, the catalog for known
+            # ones). Anything that goes wrong here falls through to the scraper passes.
+            if _catalog_enabled(country_code, search_globally):
+                try:
+                    ranked = await _run_catalog_flow(
+                        gemini_localized_query or deterministic_query, collected_params,
+                        city, country, country_code, embedding or None,
+                        excluded_urls or None, on_event=emit, user_language=detected_language,
+                        excluded_keywords=excluded_keywords or None, price_floor=price_floor,
+                        community_picks=community_picks or None,
+                    )
+                except Exception as _catalog_exc:
+                    logger.warning("[CATALOG] flow failed, using scraper pipeline: %s", _catalog_exc)
+                    ranked = []
+                if not ranked:
+                    logger.info("[CATALOG] no result — falling back to the scraper pipeline")
+
+            if not ranked:
+                ranked = await _run_parallel_passes(
+                    deterministic_query, collected_params, city, country,
+                    niche=combined_niche,
+                    mainstream=local_mainstream or None,
+                    run_mainstream=run_mainstream,
+                    excluded_urls=excluded_urls or None,
                     on_event=emit, user_language=detected_language,
                     excluded_keywords=excluded_keywords or None,
                     price_floor=price_floor,

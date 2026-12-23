@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,7 +13,22 @@ async def _lifespan(app: FastAPI):
     # Warm the retailers cache from Supabase so the first request doesn't block.
     from services import retailers_service
     retailers_service.preload()
-    yield
+
+    # Keep catalog prices and stock fresh in the background (needs SerpApi to have
+    # filled the catalog, and migration 013). Uses the scraper only: no API calls.
+    refresh_task = None
+    if (
+        settings.catalog_refresh_enabled
+        and settings.data_source.strip().lower() != "scraper"
+        and settings.serpapi_api_key
+    ):
+        from services import catalog_pipeline
+        refresh_task = asyncio.create_task(catalog_pipeline.refresh_loop())
+    try:
+        yield
+    finally:
+        if refresh_task:
+            refresh_task.cancel()
 
 
 app = FastAPI(title="SmartShop Assistant API", lifespan=_lifespan)

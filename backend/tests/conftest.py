@@ -38,6 +38,14 @@ def sse_statuses(resp) -> list[str]:
     return [ev["message"] for ev in sse_events(resp) if ev.get("type") == "status"]
 
 
+@pytest.fixture(autouse=True)
+def _scraper_data_source(monkeypatch):
+    """Tests must never call SerpApi or the catalog tables, even when the developer's
+    .env holds a SerpApi key. Catalog tests opt in by setting data_source themselves."""
+    from core.config import settings
+    monkeypatch.setattr(settings, "data_source", "scraper")
+
+
 @pytest.fixture
 def client():
     return TestClient(app)

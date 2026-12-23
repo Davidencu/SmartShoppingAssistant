@@ -247,19 +247,22 @@ At the same time as the main search, an AI looks up what reviewers, forums and R
 
 ### ④ Finding product pages
 
-SmartShop asks a search engine built for AI tools (Tavily) for product pages, **only on shops that sell your kind of product**. It tries shops in this order and stops as soon as it has good results:
+> When a SerpApi key is set, this step is first tried through the [Product Catalog](#the-product-catalog). What follows is the scraper pipeline, used when there is no key, no quota left, or the catalog finds nothing.
 
-1. **Specialty shops** in your country, plus specialty shops that ship worldwide.
-2. **Big shops** in your country (eMAG, Altex, Flanco…).
-3. **Big shops worldwide** (Amazon, eBay…). You are told when this happens.
+SmartShop asks a search engine built for AI tools (Tavily) for product pages, **only on shops that sell your kind of product**. It searches two groups of shops **at the same time** and ranks everything together:
 
-Specialty shops come first because their pages are easier to read and they often stock things the big shops don't.
+1. **Specialty shops** in your country, plus specialty shops that ship worldwide. Their pages are easier to read and they often stock things the big shops don't.
+2. **Big shops** in your country (eMAG, Altex, Flanco…), which have far more stock. At most 18 of their pages are downloaded per search, to keep proxy costs predictable.
+
+If neither group gives a usable product, it falls back to a third group: **big shops worldwide** (Amazon, eBay…). You are told when this happens.
+
+Because the two groups are ranked together, big shops usually win on score. One of the three result slots is kept for a specialty shop whenever its best product scores within 10 points of the third-best result. If one group fails or finds nothing, the other still produces results.
 
 Pages that clearly aren't one product (category pages, search results, blog posts) are discarded before anything is downloaded. If the search names specific models (for example "Sony WH-CH720N"), those are searched one by one, because a model name leads to the product page while a general term leads to a category page.
 
 ### ⑤ Reading the pages
 
-Each product page is downloaded and the useful facts are pulled out: price, currency, stock, star rating, number of reviews, brand, delivery time, shipping cost. Out-of-stock and over-budget pages are removed, and the 10 pages with the most information move on. See [How SmartShop Reads Shop Websites](#how-smartshop-reads-shop-websites).
+Each product page is downloaded and the useful facts are pulled out: price, currency, stock, star rating, number of reviews, brand, delivery time, shipping cost. Out-of-stock and over-budget pages are removed, and the 10 pages with the most information move on. The AI's suggested minimum price is only a hint: if it leaves fewer than three products, it is halved. See [How SmartShop Reads Shop Websites](#how-smartshop-reads-shop-websites).
 
 ### ⑥ Scoring and ranking
 
@@ -267,7 +270,7 @@ Every remaining product is scored on value for money, quality, delivery and sell
 
 ### ⑦ Double-checking
 
-A second AI model looks at the top picks and removes anything that isn't the type of product you asked for (for example a fridge *filter* when you wanted a fridge). If that model is unavailable, the check is skipped and the picks are kept.
+A second AI model looks at the best 8 scored products and removes anything that isn't the type of product you asked for (for example a fridge *filter* when you wanted a fridge). **A rejected product is replaced by the next best approved one**, so you still get three results whenever three good candidates exist. If that model is unavailable, the check is skipped and the top three are kept.
 
 ### If nothing is found
 
@@ -381,6 +384,43 @@ Your city and country are used to find shops near you. No street address or post
 - Passkeys only work on `localhost` or over **HTTPS**, and `RP_ID` / `FRONTEND_ORIGIN` must match the site's real domain and origin (see [Settings](#settings)).
 
 </details>
+
+---
+
+## The Product Catalog
+
+Searching the open web for every question gave few usable pages (about 1 in 10 downloaded pages was a valid, in-stock product). So SmartShop now keeps its own **catalog** and only goes looking for products it doesn't know yet. It is on whenever `SERPAPI_API_KEY` is set and migration 013 is applied (`DATA_SOURCE=scraper` turns it off). If anything in it fails, the search quietly falls back to the older scraper pipeline described above.
+
+```
+NEW search wording (not in the catalog)
+  → 1 SerpApi search (Google Shopping)  → the 3 best-reviewed products
+  → 1 SerpApi product lookup each       → the shops' own product-page links
+  → the scraper reads each shop page    → real price, stock, barcode (GTIN)
+  → everything is saved to the catalog  → scored and shown as usual
+
+KNOWN search wording (same words or the same meaning, within 7 days)
+  → read its products from the catalog                  (0 SerpApi calls)
+  → re-read only the shop pages older than 6 hours      (scraper, no API call)
+  → scored and shown as usual
+
+BACKGROUND (every 30 minutes, scraper only)
+  → re-read the 20 offers that are due (24 h since last check, recently shown first)
+  → update price and stock, add a price-history row when either changed
+  → an offer that fails 3 checks in a row is switched off
+```
+
+**What it costs.** A new search wording uses about 4 SerpApi calls (1 search + 3 product lookups); a known one uses none. Every call is counted in `api_usage`, and once `SERPAPI_MONTHLY_LIMIT` (default 240, matching the free 250) is reached, or if the counter can't be read, no call is made and the scraper pipeline answers instead.
+
+**How the same search is recognised.** The wording is normalised (lower case, no diacritics, budget words and "buy" removed), so "Căști ANC sub 800 lei" and "casti anc" are the same key. A different wording with the same meaning is matched by its embedding (similarity above 0.92, same country).
+
+**Honesty about prices.** When a shop page can't be read right now (blocked, timed out), the offer is still shown with Google's price, and its explanation says the price comes from Google Shopping and wasn't checked on the shop's page.
+
+**What it stores for later.** Every product has its title, image, shop links, price history and, when a shop page publishes it, its barcode. That is the dataset for the planned product-matching model (same product in different shops).
+
+**Limits.**
+- It needs the SerpApi key, and a country SmartShop knows. Searches "anywhere in the world" skip the catalog.
+- Shops in the catalog are only those in `supported_retailers`; a product sold only elsewhere is dropped.
+- Check SerpApi's and Google's terms before keeping their results in your own database for a public service.
 
 ---
 
@@ -701,6 +741,13 @@ All data lives in Supabase (PostgreSQL). Only the server is meant to read or wri
 | `scrape_cache` | Recently downloaded product pages, 24 hours |
 | `hostile_domains` | Shops that blocked direct visits, so the proxy is used next time |
 | `supported_retailers` | The shop list: country, tier, categories, proxy flag, active flag |
+| `catalog_products` | One row per real product found through SerpApi: Google product id, title, image, barcode (GTIN) when a shop page shows one |
+| `catalog_offers` | One row per product per shop page: the shop's own link, price, stock, rating, whether the shop page itself was read (`verified`), last check, failed checks |
+| `catalog_price_history` | A row each time an offer's price or stock changes |
+| `catalog_queries` | Search wordings that already have catalog entries, with their meaning (embedding), so a similar search later needs no SerpApi call |
+| `api_usage` | How many SerpApi calls were made this month (the spending guard) |
+
+The five `catalog_*` and `api_usage` tables have Row Level Security on with no policies: only the server can read or write them.
 
 ### Migrations (database changes), in order
 
@@ -719,6 +766,7 @@ Files live in `supabase/migrations/` and must be applied in number order.
 | `010_modify_certain_domain_flags.sql` | Marks strongly protected shops as "needs proxy" |
 | `011_retailer_categories.sql` | Shop **categories**, tags every known shop, adds 33 Romanian shops |
 | `012_search_cache_country.sql` | Makes the search memory country-aware |
+| `013_catalog.sql` | The product catalog, price history, query memory and SerpApi usage counter (see [The Product Catalog](#the-product-catalog)) |
 
 There is no `002`; the numbering simply skips it. To apply new migrations: `npx supabase db push` (preview first with `--dry-run`).
 
@@ -854,6 +902,18 @@ PROXY_HOST=geo.iproyal.com
 PROXY_PORT=12321
 PROXY_USERNAME=...
 PROXY_PASSWORD=...
+
+# ── Optional: product catalog (needs migration 013) ────────────────────────
+SERPAPI_API_KEY=...                # empty = scraper pipeline only
+DATA_SOURCE=auto                   # auto (catalog when a key is set), catalog, scraper
+SERPAPI_MONTHLY_LIMIT=240          # no SerpApi calls past this many per month
+CATALOG_LOOKUPS_PER_QUERY=3        # product lookups (direct shop links) per new query
+CATALOG_QUERY_MAX_AGE_HOURS=168    # a query's products are reused for this long
+CATALOG_STALE_AFTER_HOURS=6        # shop pages older than this are re-read when shown
+CATALOG_REFRESH_ENABLED=true       # background price and stock refresh
+CATALOG_REFRESH_INTERVAL_MINUTES=30
+CATALOG_REFRESH_BATCH=20           # offers re-checked per background run
+CATALOG_REFRESH_AFTER_HOURS=24     # an offer is due for refresh after this long
 ```
 
 Unknown variables are ignored, so old ones (`CF_WORKER_*`, `LEMONSQUEEZY_*`) can be deleted.

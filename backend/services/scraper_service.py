@@ -1207,6 +1207,7 @@ async def scrape_urls(
     urls: list[str],
     priority: int = Priority.P1_USER_REQUEST,
     on_done: Callable[[str, int, int], Awaitable[None]] | None = None,
+    use_cache: bool = True,
 ) -> list[dict]:
     """
     Parallel scrape via curl_cffi (Chrome fingerprint).
@@ -1217,6 +1218,8 @@ async def scrape_urls(
                Priority.P5_BACKGROUND for background/refresh tasks.
     on_done  — optional async callback(url, done_count, total) fired as each
                URL resolves; use this to stream real-time progress to the client.
+    use_cache — False skips the 24 h scrape_cache and always downloads the page
+               (the catalog uses this to re-check price and stock).
     Returns [{"url": "...", "markdown": "...", "jsonld": {...}}].
     """
     if not urls:
@@ -1236,7 +1239,10 @@ async def scrape_urls(
     # One Supabase query for all URLs. Hits are used as-is; only misses are
     # downloaded live (and written back to scrape_cache by _fetch_one_sync).
     loop = asyncio.get_running_loop()
-    cached = await loop.run_in_executor(_scrape_executor, _db_cache_get_many, filtered_urls)
+    cached = (
+        await loop.run_in_executor(_scrape_executor, _db_cache_get_many, filtered_urls)
+        if use_cache else {}
+    )
 
     futures = []
     for url in filtered_urls:

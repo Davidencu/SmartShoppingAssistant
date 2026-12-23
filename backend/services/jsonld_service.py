@@ -214,6 +214,16 @@ def _extract_from_product(product: dict) -> dict:
     elif isinstance(brand, str):
         facts["brand"] = brand
 
+    # Product identifiers: the barcode (GTIN/EAN) is what lets the catalog recognise
+    # the same product in different shops. Kept out of the scoring inputs.
+    for key in ("gtin13", "gtin14", "gtin12", "gtin8", "gtin"):
+        code = re.sub(r"\D", "", str(product.get(key) or ""))
+        if len(code) in (8, 12, 13, 14):
+            facts["gtin"] = code
+            break
+    if mpn := product.get("mpn"):
+        facts["mpn"] = str(mpn).strip()
+
     # Offers — normalise to a single offer dict
     offers = product.get("offers") or product.get("Offers")
     if isinstance(offers, list):

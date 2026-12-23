@@ -111,6 +111,7 @@ def sanity_check_products(
     ranked: list[dict],
     user_category: str,
     user_preference: str | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
     """
     OpenAI sanity check: verify each ranked product actually matches
@@ -118,12 +119,22 @@ def sanity_check_products(
     bikes, Gemini returned cars) and product-category page titles returned as
     if they were individual products.
 
+    `ranked` may be longer than what the user will see. Rejected products are
+    skipped and the next best approved ones take their place; `limit` caps how
+    many approved products are returned (best first, ranks renumbered 1..n).
+
     Checks ONLY product type correctness — never scores, prices, or quality.
-    Fails open (returns all products unchanged) if OpenAI is unavailable.
+    Fails open (returns the first `limit` products unchanged) if OpenAI is unavailable.
     Runs synchronously — call via run_in_threadpool from async handlers.
     """
+    def _finish(items: list[dict]) -> list[dict]:
+        items = items[:limit] if limit else items
+        for n, item in enumerate(items, 1):
+            item["rank"] = n
+        return items
+
     if not ranked or not _openai_client:
-        return ranked
+        return _finish(ranked)
 
     query_desc = " ".join(filter(None, [user_preference, user_category])).strip() or user_category
     products_payload = [
@@ -156,7 +167,7 @@ def sanity_check_products(
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
             temperature=0.0,
-            max_tokens=256,
+            max_tokens=512,
         )
         raw = resp.choices[0].message.content or ""
         data = json.loads(raw)
@@ -175,7 +186,7 @@ def sanity_check_products(
             )
         else:
             logger.info("[SANITY] all %d product(s) approved for query %r", len(ranked), query_desc)
-        return approved
+        return _finish(approved)
     except Exception as exc:
-        logger.warning("[SANITY] OpenAI sanity check failed, returning all products: %s", exc)
-        return ranked
+        logger.warning("[SANITY] OpenAI sanity check failed, returning unchecked products: %s", exc)
+        return _finish(ranked)
