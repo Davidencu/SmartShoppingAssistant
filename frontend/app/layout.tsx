@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   description: "Agentic commerce platform",
   other: {
        profitshareid: "b753bc6b1999c1308ee1f2fc5007711d",
-  },
+  }, 
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
