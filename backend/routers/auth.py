@@ -26,7 +26,6 @@ from models.user import (
     EmailCheckRequest,
     MagicLinkVerifyRequest,
     OTPRequest,
-    OTPVerifyRequest,
     PasskeyChallengeRequest,
     PasskeyRegisterRequest,
     PasskeyVerifyRequest,
@@ -118,58 +117,6 @@ async def send_otp(req: OTPRequest):
         raise HTTPException(status_code=500, detail="Failed to send confirmation email")
 
     return {"message": "OTP sent to your email"}
-
-
-@router.post("/verify-otp")
-async def verify_otp(req: OTPVerifyRequest):
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{settings.supabase_url}/auth/v1/verify",
-            json={"type": "email", "email": req.email, "token": req.otp},
-            headers={
-                "apikey": settings.supabase_anon_key,
-                "Content-Type": "application/json",
-            },
-        )
-
-    if resp.status_code != 200:
-        raise HTTPException(status_code=400, detail="Invalid or expired OTP")
-
-    data = resp.json()
-    user_id: str = data["user"]["id"]
-
-    reg = _registration_data.get(req.email)
-    if not reg:
-        raise HTTPException(status_code=400, detail="Registration session expired, please start again")
-
-    supabase = get_supabase_admin()
-    supabase.table("profiles").insert(
-        {
-            "id": user_id,
-            "email": req.email,
-            "phone": reg["phone"],
-            "city": reg["city"],
-            "state": reg.get("state"),
-            "country": reg["country"],
-        }
-    ).execute()
-    options = generate_registration_options(
-        rp_id=settings.rp_id,
-        rp_name=settings.rp_name,
-        user_id=user_id.encode(),
-        user_name=req.email,
-        user_display_name=req.email,
-        authenticator_selection=AuthenticatorSelectionCriteria(
-            resident_key=ResidentKeyRequirement.REQUIRED,
-            user_verification=UserVerificationRequirement.REQUIRED,
-        ),
-    )
-    _challenges[req.email] = options.challenge
-
-    return {
-        "user_id": user_id,
-        "options": json.loads(options_to_json(options)),
-    }
 
 
 @router.post("/passkey/register")

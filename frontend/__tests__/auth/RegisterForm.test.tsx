@@ -16,7 +16,6 @@ jest.mock("@/lib/api", () => {
     ApiError,
     sendOtp: jest.fn(),
     checkEmail: jest.fn(),
-    verifyOtp: jest.fn(),
     registerPasskey: jest.fn(),
     getPasskeyChallenge: jest.fn(),
     verifyPasskey: jest.fn(),

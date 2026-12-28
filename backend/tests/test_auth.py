@@ -77,52 +77,13 @@ class TestSendOtp:
         assert "OTP" in resp.json()["message"]
 
 
-class TestVerifyOtp:
-    def test_invalid_otp(self, client):
-        with patch("routers.auth.httpx.AsyncClient") as mock_cls:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 400
-            mock_ac = AsyncMock()
-            mock_ac.post = AsyncMock(return_value=mock_resp)
-            mock_ac.__aenter__ = AsyncMock(return_value=mock_ac)
-            mock_ac.__aexit__ = AsyncMock(return_value=None)
-            mock_cls.return_value = mock_ac
-
-            resp = client.post(
-                "/auth/verify-otp", json={"email": "test@example.com", "otp": "000000"}
-            )
-        assert resp.status_code == 400
-
-    def test_success(self, client, mock_supabase):
-        import routers.auth as auth_module
-
-        auth_module._registration_data["test@example.com"] = {
-            "phone": "+40712345678",
-            "city": "City",
-            "state": None,
-            "country": "RO",
-        }
-
-        with patch("routers.auth.httpx.AsyncClient") as mock_cls:
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.json.return_value = {"user": {"id": "new-user-uuid"}}
-            mock_ac = AsyncMock()
-            mock_ac.post = AsyncMock(return_value=mock_resp)
-            mock_ac.__aenter__ = AsyncMock(return_value=mock_ac)
-            mock_ac.__aexit__ = AsyncMock(return_value=None)
-            mock_cls.return_value = mock_ac
-
-            mock_supabase.table.return_value.insert.return_value.execute.return_value = MagicMock()
-
-            resp = client.post(
-                "/auth/verify-otp", json={"email": "test@example.com", "otp": "123456"}
-            )
-
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["user_id"] == "new-user-uuid"
-        assert "options" in data
+class TestVerifyOtpRemoved:
+    def test_route_no_longer_exists(self, client):
+        """The unused OTP route was removed; it must not create accounts any more."""
+        resp = client.post(
+            "/auth/verify-otp", json={"email": "test@example.com", "otp": "123456"}
+        )
+        assert resp.status_code in (404, 405)
 
 
 class TestPasskeyRegister:

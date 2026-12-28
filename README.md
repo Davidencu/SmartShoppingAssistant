@@ -380,7 +380,6 @@ Your city and country are used to find shops near you. No street address or post
 - **Sign-in:** `POST /auth/check-email` → `POST /auth/passkey/challenge` → browser `navigator.credentials.get()` → `POST /auth/passkey/verify`. The signature counter is updated to block replayed logins.
 - **Token:** the server issues a 24-hour HS256 JWT. The website stores it in `localStorage` as `smartshop_token` and sends it as `Authorization: Bearer …`.
 - **Sign-up state is in server memory.** A server restart between the email and the passkey step makes the user start again.
-- `POST /auth/verify-otp` (6-digit code) exists in the server but the website doesn't use it, and on its own it doesn't complete a registration.
 - Passkeys only work on `localhost` or over **HTTPS**, and `RP_ID` / `FRONTEND_ORIGIN` must match the site's real domain and origin (see [Settings](#settings)).
 
 </details>
@@ -666,7 +665,6 @@ The server also publishes interactive docs at `/docs` (FastAPI's built-in page).
 | `POST /auth/passkey/register` | No | `{email, credential}` → `{token}` |
 | `POST /auth/passkey/challenge` | No | `{email}` → `{options}` (sign-in options) |
 | `POST /auth/passkey/verify` | No | `{email, credential}` → `{token}` |
-| `POST /auth/verify-otp` | No | Unused by the website (see [Logging In](#logging-in)) |
 | `POST /search/chat` | Yes | Run a search. **Streams** Server-Sent Events (below) |
 | `GET /search/history` | Yes | `{entries: [...]}`, your last 50 turns, newest first |
 | `POST /search/admin/clear-cache` | Admin | Wipe the three memories. `403` unless your email is in `ADMIN_EMAILS` |
@@ -730,7 +728,7 @@ This format is locked by a test on both sides (`backend/tests/mock/test_sse_cont
 
 All data lives in Supabase (PostgreSQL). Only the server is meant to read or write it; the website never talks to the database directly. The server uses the service-role key.
 
-> **Access control gap.** Row Level Security protects the tables that hold user data (`profiles`, `passkeys`, `chat_history`, `search_cache`): the public anon key sees nothing in them. It is **not** enabled on `scrape_cache` and `hostile_domains`, and the policy on `supported_retailers` allows everyone, so anyone holding the (public) anon key can read those three tables, and should be assumed able to change them. They contain no personal data, but forged cache rows could show wrong prices. See [Security and Privacy](#security-and-privacy) and the [Roadmap](#roadmap).
+> **Access control.** Every table in the `public` schema has Row Level Security on and **no policies** (migrations 014 and 015), and the public roles have no rights on the shop and page tables or the database functions. The public anon key, which ships with the website, therefore can't read or change anything. The server uses the service-role key, which bypasses these rules. New tables must follow the same rule: enable RLS, add no policy.
 
 | Table | What it stores |
 |---|---|
@@ -767,6 +765,8 @@ Files live in `supabase/migrations/` and must be applied in number order.
 | `011_retailer_categories.sql` | Shop **categories**, tags every known shop, adds 33 Romanian shops |
 | `012_search_cache_country.sql` | Makes the search memory country-aware |
 | `013_catalog.sql` | The product catalog, price history, query memory and SerpApi usage counter (see [The Product Catalog](#the-product-catalog)) |
+| `014_lock_down_rls.sql` | Row Level Security on every table; database functions taken away from the public roles |
+| `015_drop_open_policies.sql` | Removes the "allow everyone" policies on `scrape_cache`, `hostile_domains`, `supported_retailers` and their public table rights |
 
 There is no `002`; the numbering simply skips it. To apply new migrations: `npx supabase db push` (preview first with `--dry-run`).
 
@@ -1017,12 +1017,11 @@ A search answered from the **search memory** costs one understanding call and on
 
 - Passkey login with replay protection; tokens expire after 24 hours.
 - The browser may only call the server from the one origin set in `FRONTEND_ORIGIN`.
-- The user-data tables (`profiles`, `passkeys`, `chat_history`, `search_cache`) are protected by Row Level Security; the website holds no database keys.
+- Every database table has Row Level Security on with no policies, so the public anon key can't read or change anything (checked after migration 015: every table returned no rows or HTTP 401, and inserts were refused).
 - The cache-clearing endpoint is limited to `ADMIN_EMAILS` and locked when that is empty.
 
 **Things to be aware of**
 
-- **Three tables are open to the public anon key:** `scrape_cache` (downloaded pages), `hostile_domains` and `supported_retailers` (the shop list). A read test with the anon key returned their rows, while the user-data tables returned nothing. Writes were not tested, but with no protection on them you should assume they are possible. The anon key is public by design in Supabase and was shipped with the website in earlier versions. Someone could therefore plant a fake price in the page memory, or add or disable shops. Fix: enable Row Level Security on `scrape_cache` and `hostile_domains`, and restrict the `supported_retailers` policy to the `service_role` (a small new migration). The server uses the service-role key, which bypasses these rules, so nothing in the app would change.
 - The login token lives in the browser's `localStorage`, so a cross-site-scripting bug would expose it.
 - There is no rate limiting or bot protection on registration and search.
 - `/docs` (the interactive API page) is public unless you disable it.
@@ -1137,10 +1136,9 @@ and run both test suites.
 - **New shops were added from general knowledge.** The 33 Romanian shops in migration 011 haven't each been checked to be online and readable. Shops that block SmartShop are marked automatically after the first failed visit.
 - **One server process only**, because sign-up state is kept in memory.
 - **No rate limiting or bot protection.**
-- **Three database tables lack proper access control** (see [Security and Privacy](#security-and-privacy)).
 - **Needs a working database.** Registration, sign-in, history and two of the three memories live in Supabase.
 - **Results vary.** Shop stock and prices change, and the AI steps aren't perfectly consistent.
-- **Dead code remains:** `verify-otp`, `logistics_data.py`, `cloudflare-worker/`.
+- **Dead code remains:** `logistics_data.py`, `cloudflare-worker/`.
 
 ---
 
@@ -1150,10 +1148,9 @@ Ideas, not promises.
 
 - **Own machine-learning model.** Train a small model (image CNN plus title text) that checks whether a candidate is the right *type* of product, using the double-check's past verdicts as training data. It would replace most OpenAI calls and be measured on accuracy, cost per search and how often it has to fall back to the AI.
 - **Fewer paid services.** Local embeddings instead of Gemini's; fewer or no proxy requests; evaluate fetching page content through Tavily instead of scraping.
-- **Lock down the database.** Enable Row Level Security on `scrape_cache` and `hostile_domains`, and limit the `supported_retailers` policy to the service role. This is the most important item on the list.
 - **Rate limiting** and abuse protection; sign-up state moved out of server memory so more than one server can run.
 - **Clearer errors** when the database is unavailable ("service temporarily unavailable" instead of a generic failure).
-- **Clean-up:** remove the unused `verify-otp` route, `logistics_data.py` and `cloudflare-worker/`; bring `CLAUDE.md` up to date.
+- **Clean-up:** remove the unused `logistics_data.py` and `cloudflare-worker/`; bring `CLAUDE.md` up to date.
 - **More shops and languages** for card explanations.
 
 ### Potential improvement: a multimodal "find similar products" agent

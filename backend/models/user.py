@@ -37,11 +37,6 @@ class OTPRequest(BaseModel):
         return v
 
 
-class OTPVerifyRequest(BaseModel):
-    email: str
-    otp: str
-
-
 class PasskeyRegisterRequest(BaseModel):
     email: str
     credential: dict

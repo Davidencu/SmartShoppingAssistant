@@ -52,13 +52,6 @@ export function sendOtp(data: RegistrationData) {
   });
 }
 
-export function verifyOtp(email: string, otp: string) {
-  return request<{ user_id: string; options: object }>("/auth/verify-otp", {
-    method: "POST",
-    body: JSON.stringify({ email, otp }),
-  });
-}
-
 export function registerPasskey(email: string, credential: object) {
   return request<{ token: string }>("/auth/passkey/register", {
     method: "POST",
